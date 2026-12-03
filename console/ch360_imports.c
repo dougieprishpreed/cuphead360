@@ -1246,6 +1246,57 @@ static void learn_add(unsigned frame, const char* key, int id) {
     learned_n++;
 }
 
+/* ---- the warm start (GameData/readahead.txt) ----
+ * "warm <scene>" lines name the scenes whose learned list's own art is read under the loading screen into free room
+ * (ch360_plat_texture_warm), in the list's order; the player's art (the player, chalice and weapon atlases: whose pages
+ * depend on who plays and what they carry) is left to the read-ahead. A readahead.txt next to default.xex adds lines
+ * ("warm <scene>", or "nowarm <scene>" to leave one out). tools/stage_console.py stages console/readahead.txt. */
+#define WARM_SCENES 128
+static char warm_scenes[WARM_SCENES][64];
+static unsigned char warm_on[WARM_SCENES];
+static unsigned warm_n, warm_read_done;
+
+static void warm_read(const char* path) {
+    FILE* f = fopen(path, "rb");
+    char line[256];
+    if (f == NULL) return;
+    while (fgets(line, sizeof(line), f) != NULL) {
+        char word[16], name[64];
+        unsigned i;
+        char* hash = strchr(line, '#');
+        if (hash != NULL) *hash = 0;
+        if (sscanf(line, "%15s %63s", word, name) != 2) continue;
+        if (strcmp(word, "warm") != 0 && strcmp(word, "nowarm") != 0) continue;
+        for (i = 0; i < warm_n && strcmp(warm_scenes[i], name) != 0; i++) {}
+        if (i == warm_n) {
+            if (warm_n == WARM_SCENES) continue;
+            strcpy(warm_scenes[warm_n++], name);
+        }
+        warm_on[i] = strcmp(word, "warm") == 0;
+    }
+    fclose(f);
+}
+
+static int warm_scene(const char* scene) {
+    unsigned i;
+    if (!warm_read_done) {
+        char path[768];
+        warm_read_done = 1;
+        snprintf(path, sizeof(path), "%s/GameData/readahead.txt", learn_root);
+        warm_read(path);
+        snprintf(path, sizeof(path), "%s/readahead.txt", learn_root);
+        warm_read(path);
+    }
+    for (i = 0; i < warm_n; i++)
+        if (strcmp(warm_scenes[i], scene) == 0) return warm_on[i];
+    return 0;
+}
+
+static int learn_player_art(const char* key) {
+    return strstr(key, "bundles_atlas_player") != NULL || strstr(key, "bundles_atlas_chalice") != NULL
+        || strstr(key, "bundles_atlas_weapon") != NULL;
+}
+
 /* A scene begins (SceneLoad's activation): the last one's list saved, this one's read. */
 static void learn_begin(const char* scene) {
     char path[768], line[512];
@@ -1257,6 +1308,7 @@ static void learn_begin(const char* scene) {
     learn_asks = 0;
     if (scene == NULL || !scene[0] || strcmp(scene, "scene_load_helper") == 0 || strlen(scene) >= sizeof(learn_scene)) return;
     ch360_plat_texture_first(-1);   /* the scene before's first pages no longer kept for it */
+    ch360_plat_texture_warm(-1);
     strcpy(learn_scene, scene);
     snprintf(path, sizeof(path), "%s/learned/%s.txt", learn_root, scene);
     f = fopen(path, "rb");
@@ -1282,6 +1334,11 @@ static void learn_begin(const char* scene) {
         unsigned k;
         for (k = 0; k < learned_loaded; k++)
             if (learned[k].frame < LEARN_FIRST_FRAMES && learned[k].id >= 0) ch360_plat_texture_first(learned[k].id);
+    }
+    if (warm_scene(scene)) {   /* the level's own art, in the list's order, into free room under the loading screen */
+        unsigned k;
+        for (k = 0; k < learned_loaded; k++)
+            if (learned[k].id >= 0 && !learn_player_art(learned[k].key)) ch360_plat_texture_warm(learned[k].id);
     }
 }
 

@@ -100,6 +100,7 @@ def main():
            # archspec reads its json/cpu files then
            "--collect-all", "astc_encoder", "--collect-all", "archspec",
            "--add-data", os.path.join(ROOT, "console", "artscale.txt") + sep + "console",
+           "--add-data", os.path.join(ROOT, "console", "readahead.txt") + sep + "console",
            "--add-data", learned + sep + os.path.join("console", "learned"),
            "--add-data", note + sep + "."]
     for t in TOOLS:

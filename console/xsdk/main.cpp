@@ -555,11 +555,17 @@ struct Tex {
     unsigned waited_frame;   // the last frame that waited for it (each wait counted once: WaitCauses)
     bool first_wanted;       // one of the scene's first seconds' pages (Renderer::first), not drawn yet
     bool without_logged;     // drawn without its texture: logged once (Renderer::draw_without)
+    bool drawn_since_load;   // drawn since it was last loaded (a reload counts towards its credit only then)
+    bool evicted_drawn;      // let go after being drawn (evicted and drawn_since_load when let go)
+    bool warm;               // read by the warm start (Renderer::warm) and not drawn yet: the first to give way
+    unsigned warm_rank;      // its place in the scene's learned list (the later, the sooner it gives way)
     Tex() : image(VK_NULL_HANDLE), mem(VK_NULL_HANDLE), view(VK_NULL_HANDLE), set(VK_NULL_HANDLE), w(0), h(0),
             format(VK_FORMAT_UNDEFINED), bytes(0), last_used(0), retry_at(0), failed(false), pinned(false), loading(false), prefetching(false),
             pre_wanted(false), unused_pre(false), soft_wanted(false), evicted(false), reloads(0), stored(NULL), stored_n(0), stored_used(0),
-            scene_kept(false), waited_frame(0), first_wanted(false), without_logged(false) {}
+            scene_kept(false), waited_frame(0), first_wanted(false), without_logged(false), drawn_since_load(false),
+            evicted_drawn(false), warm(false), warm_rank(0) {}
 };
+static unsigned long long give_way(const Tex& t, unsigned when);
 
 struct Garbage {
     VkImage image;
@@ -666,6 +672,13 @@ private:
     unsigned first_until_, first_asked_, first_read_, first_room_pages_;
     size_t first_bytes_;
     bool first_open_;
+    // The warm start (Renderer::warm): the scene's learned pages, in their order, read under the loading screen into free
+    // room; their places in the list; the counts its report gives.
+    std::deque<std::pair<int, unsigned> > warm_backlog_;
+    unsigned warm_rank_next_, warm_asked_, warm_read_;
+    size_t warm_bytes_;
+    bool warm_open_;
+    void warm_report(const char* why);
     size_t release_for_first(size_t want);
     // Items drawn without their texture (not loaded when the frame drew: retried later, failed, or no room for its
     // load), since the last HOST line; each texture named once in the log.
@@ -675,6 +688,7 @@ public:
     void start_loader();
     void prefetch(int id, bool wanted);
     void first(int id);
+    void warm(int id);
     void fill(int id);
     void scene_read_ahead(bool begin);
     void take_asks();
@@ -687,7 +701,7 @@ public:
         if (waits_.held_low_mb == 0 || free_mb < waits_.held_low_mb) waits_.held_low_mb = free_mb;
     }
     // A level's fill counts: its load waits for it too (up to its eight seconds).
-    int pending() const { return (int)(load_jobs_ + first_backlog_.size() + pre_backlog_.size() + soft_backlog_.size()); }
+    int pending() const { return (int)(load_jobs_ + first_backlog_.size() + pre_backlog_.size() + soft_backlog_.size() + warm_backlog_.size()); }
     // Textures the last frame drew and waited for (the level hold ends when a frame waits for none).
     int waited() const { return (int)last_waited_; }
 private:
@@ -1486,8 +1500,13 @@ bool Renderer::make_image(Tex& t, VkFormat format, int w, int h, VkImageUsageFla
     t.format = format;
     t.bytes = size;
     texture_bytes_ += t.bytes;
-    if (t.evicted && t.reloads < 255) ++t.reloads;
+    // A reload earns credit only if the page had been drawn before it was let go: the read-ahead's and the warm start's
+    // pages let go before anyone drew them earned it too, and kept themselves over pages in use (tools/readahead_sim.py, p6
+    // against p0 over 51 levels' traces: 18 better, 3 a hitch worse with no more waiting).
+    if (t.evicted && t.evicted_drawn && t.reloads < 255) ++t.reloads;
     t.evicted = false;
+    t.evicted_drawn = false;
+    t.drawn_since_load = false;
     return true;
 }
 
@@ -1634,6 +1653,8 @@ void Renderer::load_for(int id) {
         t->last_used = frame_no_;
         t->unused_pre = false;
         t->first_wanted = false;   // drawn: an ordinary page from here
+        t->warm = false;
+        if (t->image) t->drawn_since_load = true;
         // Drawn this frame: waited for (finish_waits) rather than drawn without it (the sixteenth run's
         // flicker: the logo, transitions, the onion's new pages); also when the in-flight cap kept it back.
         if (g_loader && (t->loading || (!t->image && !t->failed && !t->key.empty() && frame_no_ >= t->retry_at))) waiting_.push_back(id);
@@ -1862,6 +1883,9 @@ void Renderer::start_loader() {
     first_until_ = first_asked_ = first_read_ = first_room_pages_ = 0;
     first_bytes_ = 0;
     first_open_ = false;
+    warm_rank_next_ = warm_asked_ = warm_read_ = 0;
+    warm_bytes_ = 0;
+    warm_open_ = false;
     without_items_ = without_named_ = 0;
     if (ch360_ctex_pack < 0) return;
     g_arena = (unsigned char*)malloc(LOAD_ARENA);
@@ -2078,20 +2102,54 @@ void Renderer::first(int id) {
     if (!hold_feed_) feed_prefetch();
 }
 
+// The warm start: a page of the scene's learned list (its own art, in the order its plays first drew it: ch360_imports.c
+// learn_begin, for the levels GameData/readahead.txt names), read under the loading screen into free room only, the
+// level's hold waiting for it (pending). Not drawn yet, it gives way before any other page, the latest in the list first
+// (give_way). The read-ahead's asks come a median 0-4 frames before their page is first drawn, too late for a 60-250 ms
+// read; tools/readahead_sim.py over 51 levels' traces with the console's learned lists: 1,253 frames over 8 ms late at
+// 190 MB of room -> 959 (p5; the levels it didn't help everywhere left out). -1: a new scene.
+const size_t WARM_RESERVE = 16u << 20;
+void Renderer::warm(int id) {
+    if (id < 0) {
+        if (warm_open_) warm_report("a new scene");
+        warm_backlog_.clear();
+        warm_rank_next_ = warm_asked_ = warm_read_ = 0;
+        warm_bytes_ = 0;
+        warm_open_ = false;
+        return;
+    }
+    Tex* t = tex(id);
+    if (!t || t->key.empty() || t->failed) return;
+    unsigned rank = warm_rank_next_++;
+    ++warm_asked_;
+    warm_open_ = true;
+    if (t->image || t->loading) return;
+    warm_backlog_.push_back(std::make_pair(id, rank));
+    if (!hold_feed_) feed_prefetch();
+}
+
+void Renderer::warm_report(const char* why) {
+    if (!warm_open_) return;
+    warm_open_ = false;
+    logf("HOST warm start: %u of the scene's %u learned pages read (%u MB), %u left (%s)", warm_read_, warm_asked_,
+         (unsigned)(warm_bytes_ >> 20), (unsigned)warm_backlog_.size(), why);
+}
+
 // Room for a first seconds' page: textures the last frames didn't draw that aren't among them, least recently drawn
 // first (the scene before's, then the load's asks for later in the scene).
 size_t Renderer::release_for_first(size_t want) {
-    std::vector<std::pair<unsigned, size_t> > order;
+    std::vector<std::pair<unsigned long long, size_t> > order;
     for (size_t i = 0; i < textures_.size(); ++i) {
         const Tex& t = textures_[i];
         if (t.image && !t.key.empty() && !t.pinned && !t.first_wanted && frame_no_ - t.last_used > 3)
-            order.push_back(std::make_pair(t.last_used, i));
+            order.push_back(std::make_pair(give_way(t, t.last_used), i));
     }
     std::sort(order.begin(), order.end());
     size_t freed = 0;
     for (size_t k = 0; k < order.size() && freed < want; ++k) {
         Tex& t = textures_[order[k].second];
         freed += t.bytes;
+        t.evicted_drawn = t.drawn_since_load;
         destroy(t, true);
         t.evicted = true;
         ++evictions;
@@ -2161,7 +2219,7 @@ void Renderer::scene_read_ahead(bool begin) {
 }
 
 void Renderer::feed_prefetch() {
-    if (first_backlog_.empty() && pre_backlog_.empty() && soft_backlog_.empty() && !fill_open_ && !first_open_) return;
+    if (first_backlog_.empty() && pre_backlog_.empty() && soft_backlog_.empty() && warm_backlog_.empty() && !fill_open_ && !first_open_) return;
     unsigned free_mb, total_mb;
     memory_mb(&free_mb, &total_mb);   // once: the jobs queued below count through load_bytes_
     if (!first_backlog_.empty() && frame_no_ > first_until_) {
@@ -2230,6 +2288,45 @@ void Renderer::feed_prefetch() {
         if (!queue_load(pre_backlog_.front(), *t, true) && !t->failed) goto fill;   // the rings or the in-flight cap: next frame
         t->pre_wanted = false;
         pre_backlog_.pop_front();
+    }
+    // The warm start, behind every other ask: only under the loading screen (it stops when the scene begins to play),
+    // only into free room (nothing is let go for it), WARM_RESERVE left free.
+    if (!warm_backlog_.empty()) {
+        if (!(g_log_loading || hold_feed_)) {
+            warm_report("the scene began");
+            warm_backlog_.clear();
+        }
+        while (!warm_backlog_.empty()) {
+            int id = warm_backlog_.front().first;
+            Tex* t = tex(id);
+            if (!t || t->image || t->loading || t->failed || t->key.empty() || frame_no_ < t->retry_at) {
+                warm_backlog_.pop_front();
+                continue;
+            }
+            if (pre_bytes_ > (8u << 20)) goto fill;
+            if (texture_bytes_ + load_bytes_ + PAGE_MAX + WARM_RESERVE > TEXTURE_BUDGET) {
+                warm_report("no more room");
+                warm_backlog_.clear();
+                break;
+            }
+            unsigned need_mb = MEMORY_FLOOR_MB + (unsigned)(load_bytes_ >> 20) + (unsigned)((PAGE_MAX + WARM_RESERVE) >> 20);
+            if (free_mb < need_mb) {
+                memory_mb(&free_mb, &total_mb);
+                if (free_mb < need_mb) {
+                    warm_report("no more room");
+                    warm_backlog_.clear();
+                    break;
+                }
+            }
+            size_t before = load_bytes_;
+            if (!queue_load(id, *t, true) && !t->failed) goto fill;   // the rings or the in-flight cap: next frame
+            t->warm = true;
+            t->warm_rank = warm_backlog_.front().second;
+            warm_bytes_ += load_bytes_ - before;
+            ++warm_read_;
+            warm_backlog_.pop_front();
+        }
+        if (warm_backlog_.empty() && warm_open_) warm_report("all read");
     }
 fill:   // a level's fill reads into its own block: not held back with the read-ahead
     while (!soft_backlog_.empty()) {
@@ -2441,6 +2538,13 @@ void Renderer::load_packed(int id, Tex& t) {
     }
 }
 
+// The order pages give way in (ascending): the warm start's pages no one has drawn yet first, those the scene's learned
+// list expects latest first (they were read only into free room, on a guess); then the rest by when last drawn.
+static unsigned long long give_way(const Tex& t, unsigned when) {
+    if (t.warm) return 0xFFFFFFFFull - t.warm_rank;
+    return (1ull << 32) | when;
+}
+
 // Frees textures not drawn in the last three frames (the GPU is done with
 // them: two frames are in flight), oldest first, until want bytes are freed.
 // A texture read again after being let go counts RELOAD_CREDIT frames
@@ -2449,7 +2553,7 @@ void Renderer::load_packed(int id, Tex& t) {
 // times (the player's, the explosions'), let go for pages behind the camera
 // that never came back.
 size_t Renderer::release_unused(size_t want) {
-    std::vector<std::pair<unsigned, size_t> > order;
+    std::vector<std::pair<unsigned long long, size_t> > order;
     // The least recently drawn or asked for first. Read-ahead pages not drawn yet went first before the thirty-ninth
     // run: they were the ones about to be drawn (within reach of the view, asked again every 30 game frames), and
     // each frame's own load let them go, to be read again moments later.
@@ -2457,13 +2561,14 @@ size_t Renderer::release_unused(size_t want) {
         if (textures_[i].image && !textures_[i].key.empty() && !textures_[i].pinned && frame_no_ - textures_[i].last_used > 2) {
             const Tex& t = textures_[i];
             unsigned credit = (t.reloads < RELOAD_CAP ? t.reloads : RELOAD_CAP) * RELOAD_CREDIT;
-            order.push_back(std::make_pair(t.last_used + credit, i));
+            order.push_back(std::make_pair(give_way(t, t.last_used + credit), i));
         }
     std::sort(order.begin(), order.end());
     size_t freed = 0;
     for (size_t k = 0; k < order.size() && freed < want; ++k) {
         Tex& t = textures_[order[k].second];
         freed += t.bytes;
+        t.evicted_drawn = t.drawn_since_load;
         destroy(t, true);
         t.evicted = true;
         ++evictions;
@@ -2474,19 +2579,22 @@ size_t Renderer::release_unused(size_t want) {
 // Frees textures not drawn (or, read ahead, not wanted) for more than age frames, oldest first, until want
 // bytes are freed: room for read-ahead. The often reloaded wait their credit longer (release_unused).
 size_t Renderer::release_aged(size_t want, unsigned age) {
-    std::vector<std::pair<unsigned, size_t> > order;
+    std::vector<std::pair<unsigned long long, size_t> > order;
     for (size_t i = 0; i < textures_.size(); ++i) {
         const Tex& t = textures_[i];
         unsigned credit = (t.reloads < RELOAD_CAP ? t.reloads : RELOAD_CAP) * RELOAD_CREDIT;
-        // the scene's first seconds' pages not drawn yet stay through its first FIRST_FRAMES frames (Renderer::first)
-        if (t.image && !t.key.empty() && !t.pinned && frame_no_ - t.last_used > age + credit && !(t.first_wanted && frame_no_ <= first_until_))
-            order.push_back(std::make_pair(t.last_used + credit, i));
+        // the scene's first seconds' pages not drawn yet stay through its first FIRST_FRAMES frames (Renderer::first);
+        // the warm start's not drawn yet give way at any age
+        if (t.image && !t.key.empty() && !t.pinned && frame_no_ - t.last_used > 2
+            && (t.warm || frame_no_ - t.last_used > age + credit) && !(t.first_wanted && frame_no_ <= first_until_))
+            order.push_back(std::make_pair(give_way(t, t.last_used + credit), i));
     }
     std::sort(order.begin(), order.end());
     size_t freed = 0;
     for (size_t k = 0; k < order.size() && freed < want; ++k) {
         Tex& t = textures_[order[k].second];
         freed += t.bytes;
+        t.evicted_drawn = t.drawn_since_load;
         destroy(t, true);
         t.evicted = true;
         ++evictions;
@@ -2500,7 +2608,8 @@ void Renderer::evict() {
     for (unsigned age = 600; age >= 30 && texture_bytes_ > TEXTURE_BUDGET * 7 / 8; age /= 2)
         for (size_t i = 0; i < textures_.size() && texture_bytes_ > TEXTURE_BUDGET * 7 / 8; ++i) {
             Tex& t = textures_[i];
-            if (t.image && !t.key.empty() && !t.pinned && frame_no_ - t.last_used > age) {
+            if (t.image && !t.key.empty() && !t.pinned && (t.warm || frame_no_ - t.last_used > age)) {
+                t.evicted_drawn = t.drawn_since_load;
                 destroy(t, false);
                 t.evicted = true;
                 ++evictions;
@@ -2527,6 +2636,7 @@ void Renderer::take_asks() {
     for (size_t i = 0; i < g_asks_taken.size(); ++i) {
         const Ask& a = g_asks_taken[i];
         if (!a.key.empty()) texture_file(a.id, a.key.c_str());
+        else if (a.wanted == 4) warm(a.id);
         else if (a.wanted == 3) first(a.id);
         else if (a.wanted == 2) fill(a.id);
         else prefetch(a.id, a.wanted != 0);
@@ -3589,6 +3699,7 @@ static void ask(int id, int wanted, const char* key) {
     if (pthread_mutex_trylock(&g_gpu_lock) == 0) {
         g_renderer->take_asks();   // what was queued before it first
         if (key) g_renderer->texture_file(id, key);
+        else if (wanted == 4) g_renderer->warm(id);
         else if (wanted == 3) g_renderer->first(id);
         else if (wanted == 2) g_renderer->fill(id);
         else g_renderer->prefetch(id, wanted != 0);
@@ -3614,6 +3725,9 @@ extern "C" void ch360_plat_texture_guess(int id) {
 
 extern "C" void ch360_plat_texture_first(int id) {
     ask(id, 3, NULL);
+}
+extern "C" void ch360_plat_texture_warm(int id) {
+    ask(id, 4, NULL);
 }
 extern "C" void ch360_plat_textures_scene(int begin) {
     GpuLock lock;

@@ -371,6 +371,10 @@ def main(argv=None):
         with open(gen, "w", encoding="utf-8", newline="\n") as f:
             f.write(text)
     plans[""].append((gen, "artscale.txt"))
+    # The levels the warm start reads ahead for (console/ch360_imports.c warm_scene).
+    warm = os.path.join(ROOT, "console", "readahead.txt")
+    if os.path.exists(warm):
+        plans[""].append((warm, "readahead.txt"))
     # The old layouts' textures and clips (staged names, loose files), and packs not written this time.
     removed = 0
     for sub in ("ctex", "audio"):

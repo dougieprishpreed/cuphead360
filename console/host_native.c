@@ -291,6 +291,19 @@ void ch360_plat_texture_guess(int id) {
     if (drawn_trace) fprintf(drawn_trace, "G %ld %d\n", frame_no, id);
 }
 
+/* The warm start's pages (the scene's learned list, read under the loading screen on the console): traced ("W frame id")
+ * and counted. */
+static unsigned warm_asked;
+void ch360_plat_texture_warm(int id) {
+    if (id < 0) {
+        if (warm_asked) printf("[host] warm start's pages asked for: %u\n", warm_asked);
+        warm_asked = 0;
+        return;
+    }
+    ++warm_asked;
+    if (drawn_trace) fprintf(drawn_trace, "W %ld %d\n", frame_no, id);
+}
+
 /* A scene's first seconds' page (its learned list, read under the hold on the console): traced ("A frame id 3"), and
  * counted (CH360_TRACE_PREFETCH=1 names them). */
 static unsigned first_asked;

@@ -869,7 +869,9 @@ namespace Cuphead360.Player
             // and what it asked for (the player's first clips: the player is made after the load), until none
             // is coming or half a second passes without a page read (memory holds the rest back)
             bool done = levelFrames > 2 && levelSettled && atlases == 0 && levelClear >= 3 && (pending == 0 || (now - levelProgressAt) * 2 > hz);
-            if (done || now - levelFrom > 3 * hz)
+            // At most 12 s (3 before the warm start: a level's learned art read under the hold, GameData/readahead.txt),
+            // and half a second without a page read ends it earlier (memory holds the rest back).
+            if (done || now - levelFrom > 12 * hz)
             {
                 levelHolding = false;
                 Console.WriteLine($"LEVEL hold {name}: {levelFrames} frames, {(now - levelFrom) * 1000 / hz} ms; {levelSprites} sprites read ahead, {levelKit} for the player's weapons and super, "

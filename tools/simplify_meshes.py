@@ -297,6 +297,97 @@ def cover(v, tris, mp, alpha, alpha_max, own_max, foreign_tris, CELL):
     return np.array(new_v, np.float32), np.array(new_i, np.int64)
 
 
+# A sprite whose cover is still this many corners or more (Djimmi's star field: 43,317 of Unity's 88,218, the console's
+# glue 9 ms a frame writing it) and that covers QUAD_COVER of its rectangle or more, no other sprite reaching into it, is
+# drawn as its rectangle: its own texels outside its mesh (and PAD round it) cleared on the console's sprite pages
+# (<data>/ctexc, cluster_console.py's; run this before scale_pages.py so the smaller copies are made from them), so what
+# shows is what Unity's mesh shows. Its rectangle's fill is at most 1 / QUAD_COVER its mesh's.
+QUAD_CORNERS = 8000
+QUAD_COVER = 0.35
+
+
+def bc3_mask(path, region, keep):
+    """Alpha 0 for the texels of a CTX1 BC3 page in region (x0, y0, x1, y1, texels, block-aligned) where keep (a bool
+    array over the region, rows from the bottom as the data) is False; each block touched has its alpha block encoded
+    again in six-value mode (0 and 255 exact), the colours left as they are. Returns the texels cleared."""
+    d = bytearray(open(path, 'rb').read())
+    magic, kind, w, h, ow, oh, n = struct.unpack_from('<4s6I', d, 0)
+    if magic != b'CTX1' or kind != 2:
+        return None
+    bw = (w + 3) // 4
+    x0, y0, x1, y1 = region
+    cleared = 0
+    for by in range(y0 // 4, y1 // 4):
+        for bx in range(x0 // 4, x1 // 4):
+            sub = keep[by * 4 - y0:by * 4 - y0 + 4, bx * 4 - x0:bx * 4 - x0 + 4]
+            if sub.all():
+                continue
+            off = 28 + (by * bw + bx) * 16
+            a0, a1 = d[off], d[off + 1]
+            bits = int.from_bytes(d[off + 2:off + 8], 'little')
+            if a0 > a1:
+                pal = [a0, a1] + [((7 - k) * a0 + k * a1) // 7 for k in range(1, 7)]
+            else:
+                pal = [a0, a1] + [((5 - k) * a0 + k * a1) // 5 for k in range(1, 5)] + [0, 255]
+            vals = [pal[(bits >> (3 * t)) & 7] for t in range(16)]
+            new = [vals[t] if sub[t // 4, t % 4] else 0 for t in range(16)]
+            cleared += sum(1 for t in range(16) if vals[t] and not sub[t // 4, t % 4])
+            kept = [v for t, v in enumerate(new) if sub[t // 4, t % 4] and 0 < v < 255]
+            na0, na1 = (min(kept), max(kept)) if kept else (0, 0)
+            npal = [na0, na1] + [((5 - k) * na0 + k * na1) // 5 for k in range(1, 5)] + [0, 255]
+            nbits = 0
+            for t, v in enumerate(new):
+                idx = min(range(8), key=lambda k: abs(npal[k] - v)) if sub[t // 4, t % 4] else 6
+                nbits |= idx << (3 * t)
+            d[off], d[off + 1] = na0, na1
+            d[off + 2:off + 8] = nbits.to_bytes(6, 'little')
+    tmp = path + '.tmp'
+    with open(tmp, 'wb') as f:
+        f.write(d)
+    os.replace(tmp, path)
+    return cleared
+
+
+def clear_outside(data, jobs):
+    """The rectangles' sprites' own texels outside their meshes cleared on the sprite pages (see QUAD_CORNERS)."""
+    import cluster_console as cc
+    table = os.path.join(data, 'ctexc', 'ctexmap.bin')
+    if not jobs or not os.path.exists(table):
+        return
+    pages, targets = cc.read_table(table)
+    by_hash = dict(pages)
+    for name, pk, (W, H), rect, tx, tris in jobs:
+        boxes = by_hash.get(cc.fnv64(pk))
+        x, y, w, h = rect
+        cx, cy = (x + w / 2) / W, (y + h / 2) / H
+        box = next((b for b in boxes or [] if b[0] <= cx <= b[2] and b[1] <= cy <= b[3]), None)
+        if box is None:
+            print('  %s: not on a sprite page (no box in ctexmap.bin): left as its cover' % name)
+            continue
+        tkey = targets[box[8]]
+        tpath = os.path.join(data, 'ctexc', tkey + '.ctx')
+        if not os.path.exists(tpath):
+            continue
+        with open(tpath, 'rb') as f:
+            _, kind, PW, PH = struct.unpack_from('<4sIII', f.read(16), 0)
+        offx, offy = int(round(box[5] * PW)), int(round(box[7] * PH))
+        # the box cluster_console.py copied (its rectangle widened by MARGIN, out to whole blocks)
+        bx0 = max(0, int(np.floor((x - cc.MARGIN) / 4)) * 4)
+        by0 = max(0, int(np.floor((y - cc.MARGIN) / 4)) * 4)
+        bx1 = min(W, int(np.ceil((x + w + cc.MARGIN) / 4)) * 4)
+        by1 = min(H, int(np.ceil((y + h + cc.MARGIN) / 4)) * 4)
+        img = Image.new('L', (bx1 - bx0, by1 - by0), 0)
+        dr = ImageDraw.Draw(img)
+        for a, b, c in tris:
+            dr.polygon([(tx[k][0] - bx0, tx[k][1] - by0) for k in (a, b, c)], fill=255, outline=255)
+        keep = grow(np.asarray(img) > 0, PAD + 1)
+        n = bc3_mask(tpath, (bx0 + offx, by0 + offy, bx1 + offx, by1 + offy), keep)
+        if n is None:
+            print('  %s: its page %s isn\'t BC3: left as its cover' % (name, tkey))
+        else:
+            print('  %s: drawn as its rectangle; %d of its texels outside its mesh cleared on %s' % (name, n, tkey))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--data', default='work/GameData')
@@ -308,7 +399,7 @@ def main():
     a = ap.parse_args()
     objects = os.path.join(a.data, 'objects')
     bundles = os.path.join(objects, 'bundles')
-    out, report = {}, []
+    out, report, quads = {}, [], []
     for atlas_dir in sorted(os.listdir(bundles)):
         if not atlas_dir.startswith('atlas_'):
             continue
@@ -376,6 +467,28 @@ def main():
                     r = cover(v, tris, mp, alphas[page], a.alpha_max, a.own_max, foreign, cell)
                     if r is not None and (res is None or len(r[1]) < len(res[1])):
                         res = r
+                corners = len(res[1]) if res is not None else len(tris)
+                if corners >= QUAD_CORNERS and not foreign:
+                    tl, th = tx.min(0), tx.max(0)
+                    img = Image.new('L', (int(np.ceil(th[0] - tl[0])) + 1, int(np.ceil(th[1] - tl[1])) + 1), 0)
+                    dr = ImageDraw.Draw(img)
+                    for ta, tb, tc in tris.reshape(-1, 3):
+                        dr.polygon([(tx[k][0] - tl[0], tx[k][1] - tl[1]) for k in (ta, tb, tc)], fill=255, outline=255)
+                    covered = float((np.asarray(img) > 0).mean())
+                    tex = textures.get(page)
+                    full = os.path.join(a.data, 'ctex4k', 'bundles_%s_%s_%d.ctx' % (atlas_dir, f[:-5], page))
+                    same = False
+                    if tex and os.path.exists(full):
+                        with open(full, 'rb') as fh:
+                            _, _, pw, ph = struct.unpack_from('<4sIII', fh.read(16), 0)
+                        same = (pw, ph) == (tex['m_Width'], tex['m_Height'])
+                    if covered >= QUAD_COVER and same:
+                        r = rd['textureRect']
+                        quad = [mp.to_local(qx, qy) for qx, qy in ((tl[0], tl[1]), (th[0], tl[1]), (th[0], th[1]), (tl[0], th[1]))]
+                        res = (np.array(quad, np.float32), np.array([0, 1, 2, 0, 2, 3], np.int64))
+                        quads.append((tree['m_Name'], 'bundles_%s_%s_%d' % (atlas_dir, f[:-5], page),
+                                      (tex['m_Width'], tex['m_Height']), (r['x'], r['y'], r['width'], r['height']),
+                                      tx, tris.reshape(-1, 3)))
                 if res is not None:
                     out[key] = res
                 report.append((len(tris), len(res[1]) if res is not None else None, tree['m_Name'], atlas_dir))
@@ -395,6 +508,7 @@ def main():
             fo.write(struct.pack('<H', len(kb)) + kb + struct.pack('<I', len(nv)) + nv.astype('<f4').tobytes())
             fo.write(struct.pack('<I', len(idx)) + idx.astype('<u2').tobytes())
     print('wrote', dst)
+    clear_outside(a.data, quads)
 
 
 if __name__ == '__main__':

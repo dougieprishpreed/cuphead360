@@ -149,6 +149,9 @@ void ch360_plat_texture_prefetch(int id, int wanted);
  * ahead of every other ask, room made from what the last frames didn't draw and isn't one of these. -1: a new scene,
  * the last one's no longer kept as such. */
 void ch360_plat_texture_first(int id);
+/* Texture id is in the scene's learned list (its own art, in the order its plays first drew it): read under the loading
+ * screen into free room only, after every other ask; not drawn yet, the first to give way. -1: a new scene. */
+void ch360_plat_texture_warm(int id);
 /* Textures being read or waiting to be (the loader's jobs and the read-ahead asked for): the boot's hold. */
 int ch360_plat_textures_pending(void);
 /* A new scene's read-ahead begins (1: what the last frames didn't draw counts as old, room made from it) or ends
