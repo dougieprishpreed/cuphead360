@@ -1084,8 +1084,7 @@ static void tween_item(unsigned idx, U32 key, int affine, float b0, float b1) {
     draw_shift[2 * idx + 1] = dy;
 }
 
-/* ConsoleHost: this frame is the loading screen with its hourglass faded in (0 if not; else
- * 0x80000000 | the hourglass's cycle in ms << 16 | where it is in it, ms: ch360_frame.loading). */
+/* ConsoleHost: this frame is the loading screen (0 if not; else its kind, cycle and place in it: ch360_frame.loading). */
 static unsigned draw_loading;
 void i5_ch36014_loadingX5Fscreen(wasmModuleInstance* inst, U32 on) {
     (void)inst;

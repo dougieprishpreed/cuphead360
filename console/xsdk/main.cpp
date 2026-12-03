@@ -3064,12 +3064,25 @@ struct Recorded {
     std::vector<ch360_item> items;
     std::vector<ch360_vertex> verts;
 };
-Recorded g_rec[RECORD];
-unsigned g_rec_count = 0, g_rec_head = 0;   // slots holding a frame, the newest frame's slot
-// What the kept frames show (their items and modes; not textures: the hourglass's frames may be on pages of their own): the slots are
-// kept from one loading screen to the next while it's the same screen, so a hold-up in a load's first frames
-// (before the game recorded the cycle again) has the whole cycle to draw from.
-unsigned g_rec_shape = 0;
+// The kept frames, a set for each loading screen (ConsoleHost.LoadingScreen's kind: the hourglass on black, or black
+// with only the film grain and crackle; its cycle; and what the frames show: their items and modes, not textures, the
+// hourglass's frames may be on pages of their own). A set stays from one load to the next while it's the same screen,
+// so a hold-up in a load's first frames (before the game recorded the cycle again) has the whole cycle to draw from;
+// and the black screen's set stays through the hourglass's loads: every load starts on black (SceneLoader.load_cr's
+// GC.Collect and unloads come on the hourglass's first frame of fading in), one set forgot the other each time, and
+// those 1-3 s hold-ups showed a still screen (the forty-seventh run), as did the results screen's and King Dice's
+// rooms' loads, black throughout.
+const unsigned KIND_HOURGLASS = 0, KIND_BLACK = 1, KIND_FADING = 2, SETS = 6;
+struct RecSet {
+    bool used;
+    unsigned kind, period, shape;
+    unsigned count, head;              // slots holding a frame, the newest frame's slot
+    unsigned long long touched;
+    Recorded slot[RECORD];
+};
+RecSet g_sets[SETS];
+RecSet* g_cur = NULL;                  // the set the last loading frame drew from or into (the replay's)
+unsigned long long g_set_clock = 0;
 
 unsigned loading_shape(const ch360_frame* f) {
     unsigned h = f->item_count * 2654435761u;
@@ -3080,17 +3093,40 @@ unsigned loading_shape(const ch360_frame* f) {
     return h;
 }
 
-void forget_loading() {
+void forget_set(RecSet& s) {
     for (unsigned k = 0; k < RECORD; ++k) {
-        g_rec[k].kept = false;
-        std::vector<ch360_view>().swap(g_rec[k].views);
-        std::vector<ch360_item>().swap(g_rec[k].items);
-        std::vector<ch360_vertex>().swap(g_rec[k].verts);
+        s.slot[k].kept = false;
+        std::vector<ch360_view>().swap(s.slot[k].views);
+        std::vector<ch360_item>().swap(s.slot[k].items);
+        std::vector<ch360_vertex>().swap(s.slot[k].verts);
     }
-    g_rec_count = 0;
+    s.count = s.head = 0;
+    s.used = false;
 }
+
+// The set for this screen (made, in place of the one used longest ago, if want_new).
+RecSet* find_set(unsigned kind, unsigned period, unsigned shape, bool any_shape, bool want_new) {
+    RecSet* best = NULL;
+    for (unsigned i = 0; i < SETS; ++i) {
+        RecSet& s = g_sets[i];
+        if (!s.used || s.kind != kind || s.period != period || (!any_shape && s.shape != shape)) continue;
+        if (!best || s.touched > best->touched) best = &s;
+    }
+    if (best || !want_new) return best;
+    RecSet* old = &g_sets[0];
+    for (unsigned i = 0; i < SETS; ++i) {
+        if (!g_sets[i].used) { old = &g_sets[i]; break; }
+        if (g_sets[i].touched < old->touched) old = &g_sets[i];
+    }
+    forget_set(*old);
+    old->used = true;
+    old->kind = kind;
+    old->period = period;
+    old->shape = shape;
+    return old;
+}
+
 bool g_loading_screen = false;               // the last frame the game drew was the loading screen
-unsigned g_rec_period = 0;                   // the hourglass's cycle, ms (0: not known, the newest frame is drawn)
 double g_last_draw_ms = 0;
 
 // A loading screen's frame kept: the hourglass and the fader over the load's empty scene draw 6-10 items and
@@ -3106,44 +3142,52 @@ const unsigned RECORD_ITEMS = 24, RECORD_VERTICES = 2048;
 void record_loading(const ch360_frame* f) {
     bool ahead = (f->loading & 0x40000000u) != 0;
     if (!f->loading) {
-        g_loading_screen = false;   // the slots stay for the next loading screen
+        g_loading_screen = false;   // the sets stay for the next loading screen
         if (!ahead) g_log_loading = false;
         return;
     }
-    if (f->item_count > RECORD_ITEMS || f->vertex_count > RECORD_VERTICES) {
+    unsigned kind = (f->loading >> 28) & 3, period = (f->loading >> 16) & 0xFFF;
+    bool big = f->item_count > RECORD_ITEMS || f->vertex_count > RECORD_VERTICES;
+    if (kind == KIND_FADING || big) {
         if (ahead) return;
-        // the screen with a scene still drawing behind its fader: the kept frames show it as well
-        g_loading_screen = true;
+        // Shown, not kept: the hourglass fading in or out, or the screen with a scene still drawing behind its fader.
+        // A hold-up then draws the kept frames of its kind (the hourglass's for a fading one, else the black ones).
+        RecSet* s = kind == KIND_FADING ? find_set(KIND_HOURGLASS, period, 0, true, false) : find_set(kind, period, 0, true, false);
+        if (!s) s = find_set(KIND_BLACK, period, 0, true, false);
+        if (!s)
+            for (unsigned i = 0; i < SETS; ++i)
+                if (g_sets[i].used && g_sets[i].kind == KIND_BLACK && (!s || g_sets[i].touched > s->touched)) s = &g_sets[i];
+        if (s) { s->touched = ++g_set_clock; g_cur = s; }
+        g_loading_screen = s != NULL;
         g_log_loading = true;
         return;
     }
-    unsigned period = (f->loading >> 16) & 0x3FFF, shape = loading_shape(f);
-    if (period != g_rec_period || shape != g_rec_shape) forget_loading();
-    g_rec_period = period;
-    g_rec_shape = shape;
+    RecSet* s = find_set(kind, period, loading_shape(f), false, true);
+    s->touched = ++g_set_clock;
     unsigned phase = period ? (f->loading & 0xFFFF) % period : 0;
-    unsigned slot = period ? (unsigned)((unsigned long long)phase * RECORD / period) : 0;
-    Recorded& r = g_rec[slot];
-    if (!r.kept) ++g_rec_count;
+    unsigned at = period ? (unsigned)((unsigned long long)phase * RECORD / period) : 0;
+    Recorded& r = s->slot[at];
+    if (!r.kept) ++s->count;
     r.kept = true;
     r.phase = phase;
     r.views.assign(f->views, f->views + f->view_count);
     r.items.assign(f->items, f->items + f->item_count);
     r.verts.assign(f->vertices, f->vertices + f->vertex_count);
     if (ahead) return;
-    g_rec_head = slot;
+    s->head = at;
+    g_cur = s;
     g_loading_screen = true;
     g_log_loading = true;
 }
 
-// The kept frame to draw when the hourglass is at phase ms of its cycle: the newest of those
-// nearest before it (the newest frame if the cycle isn't known).
-unsigned replay_pick(unsigned phase) {
-    unsigned best = g_rec_head, gap = ~0u;
-    if (!g_rec_period) return g_rec_head;
+// The kept frame to draw when the screen is at phase ms of its cycle: the newest of those nearest before it (the
+// newest frame if the cycle isn't known).
+unsigned replay_pick(const RecSet& s, unsigned phase) {
+    unsigned best = s.head, gap = ~0u;
+    if (!s.period) return s.head;
     for (unsigned i = 0; i < RECORD; ++i) {
-        if (!g_rec[i].kept) continue;
-        unsigned d = (phase + g_rec_period - g_rec[i].phase) % g_rec_period;
+        if (!s.slot[i].kept) continue;
+        unsigned d = (phase + s.period - s.slot[i].phase) % s.period;
         if (d < gap) { gap = d; best = i; }
     }
     return best;
@@ -3157,6 +3201,7 @@ void* replay_thread(void*) {
     unsigned from_phase = 0, drawn = 0, last = ~0u;
     double stall_from = 0;
     bool replaying = false;
+    RecSet* replay_set = NULL;
     for (;;) {
         struct timespec ts = { 0, 4000000 };
         g_replay_stage = "sleeping";
@@ -3173,23 +3218,30 @@ void* replay_thread(void*) {
             continue;
         }
         double t = now_ms();
-        bool stalled = g_renderer && g_loading_screen && g_rec_count >= 8 && t - g_last_draw_ms >= REPLAY_AFTER_MS;
+        RecSet* set = g_cur;
+        bool stalled = g_renderer && g_loading_screen && set && set->count >= 8 && t - g_last_draw_ms >= REPLAY_AFTER_MS;
         if (stalled) {
             if (!replaying) {
-                from_phase = g_rec[g_rec_head].phase;
+                from_phase = set->slot[set->head].phase;
                 drawn = 0;
                 last = ~0u;
                 stall_from = g_last_draw_ms;
                 replaying = true;
+                replay_set = set;
             }
-            unsigned phase = g_rec_period ? (unsigned)((from_phase + (unsigned long long)(t - stall_from)) % g_rec_period) : 0;
-            unsigned pick = replay_pick(phase);
+            if (set != replay_set) {   // the frames' set changed (not while the game is held up): start again
+                replay_set = set;
+                from_phase = set->slot[set->head].phase;
+                last = ~0u;
+            }
+            unsigned phase = set->period ? (unsigned)((from_phase + (unsigned long long)(t - stall_from)) % set->period) : 0;
+            unsigned pick = replay_pick(*set, phase);
             if (pick == last) {   // the same picture: wait
                 pthread_mutex_unlock(&g_gpu_lock);
                 continue;
             }
             last = pick;
-            const Recorded& r = g_rec[pick];
+            const Recorded& r = set->slot[pick];
             ch360_frame f;
             memset(&f, 0, sizeof(f));
             f.views = r.views.empty() ? NULL : &r.views[0];
@@ -3204,8 +3256,9 @@ void* replay_thread(void*) {
             ++drawn;
         } else if (replaying) {
             replaying = false;
-            logf("HOST loading screen: %u frames drawn again over a %u ms hold-up (a cycle of %u ms, %u of 64 slots kept)", drawn,
-                 (unsigned)(g_last_draw_ms - stall_from), g_rec_period, g_rec_count);
+            logf("HOST loading screen: %u frames drawn again over a %u ms hold-up (%s, a cycle of %u ms, %u of 64 slots kept)", drawn,
+                 (unsigned)(g_last_draw_ms - stall_from), replay_set && replay_set->kind == KIND_BLACK ? "black" : "the hourglass",
+                 replay_set ? replay_set->period : 0, replay_set ? replay_set->count : 0);
         }
         pthread_mutex_unlock(&g_gpu_lock);
     }

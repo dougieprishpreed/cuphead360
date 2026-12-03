@@ -1611,12 +1611,15 @@ namespace Cuphead360.Engine
                 Accumulate(li, l.Current, 1f);
                 if (l.Next != null) Accumulate(li, l.Next, w);
             }
-            // A state without a motion writes nothing, defaults neither: the game ends effects and deaths
-            // in empty "Off" states (213 of its controllers' states) after clips whose last key clears
-            // the sprite, and Hilda Berg's blimp enemies showed their idle sprite again for the frame
-            // between the explosion's end and their Destroy.
+            // Write defaults, as Unity: a state without a motion writes every bound property's default (the value it
+            // had when the animator bound), the sprite too. The game hides objects so: the Baroness's head ends in
+            // "Off" after Baroness_Leave, whose last key is her last frame, and her renderer's own sprite is none;
+            // written nothing there (as from 3af42e0 to c6d642b), her last frame stayed in the castle door, and the
+            // same way stale frames stayed in Dr. Kahl's, Howling Aces' and Cala Maria's fights (the forty-seventh run).
+            // Hilda Berg's blimp minions show their idle sprite for the frame between Enemy_Explode's end (-> OFF) and
+            // their Destroy a frame later (dying_cr's WaitForAnimationToEnd): Unity's order, the same frame.
             bool writeDefaults = true;
-            if (Layers.Length > 0) { var s = StateAt(0, Layers[0].Current.State); if (s != null) writeDefaults = s.WriteDefaults && HasMotion(s); }
+            if (Layers.Length > 0) { var s = StateAt(0, Layers[0].Current.State); if (s != null) writeDefaults = s.WriteDefaults; }
             // The scripts to tell, in a list kept from call to call (a new set per animated UGUI image,
             // every frame); a write that applies another animator nests and makes its own.
             var notify = applyDepth == 0 ? notifyScratch : new List<NBehaviour>();
@@ -1650,12 +1653,6 @@ namespace Cuphead360.Engine
         }
         static readonly List<NBehaviour> notifyScratch = new List<NBehaviour>();
         static int applyDepth;
-
-        static bool HasMotion(ControllerData.State s)
-        {
-            foreach (var m in s.Sets) if (m != null) return true;
-            return false;
-        }
 
         /// <summary>
         /// A write that turns an object or a behaviour on or off: written after the frame's values, so
@@ -2011,7 +2008,7 @@ namespace Cuphead360.Engine
         /// <summary>Unity's warning, once per controller, state and layer, naming them (as names when the controller knows them).</summary>
         static void NoState(NAnimator a, int hash, int layer)
         {
-            if (!warnedParams.Add((a.Data, hash ^ (layer << 24)))) return;
+            if (!Warned(a.Data, hash ^ (layer << 24))) return;
             string n = a.Data.NameOf((uint)hash);
             Log.Line($"UNITY Warning: Animator.GotoState: State could not be found ({a.GameObject?.Name}, {(string.IsNullOrEmpty(n) ? "hash " + hash : n)}, layer {layer})");
         }
@@ -2102,13 +2099,19 @@ namespace Cuphead360.Engine
             {
                 // Once per controller and parameter: projectiles set "Parry" on animators without one
                 // hundreds of times a fight, and each log line costs on the console.
-                if (a?.Data != null && warnedParams.Add((a.Data, id)))
+                if (a?.Data != null && Warned(a.Data, id))
                     Log.Line("UNITY Warning: Parameter '" + (a.Data.NameOf((uint)id) is string n && n.Length > 0 ? n : "Hash " + id) + "' does not exist.");
                 return -1;
             }
             return i;
         }
-        static readonly HashSet<(object, int)> warnedParams = new HashSet<(object, int)>();
+        // The warnings said, by controller: held weakly. A set of (controller, id) kept every controller that ever warned
+        // alive, with its clips and their sprites (projectiles set "Parry" on animators without one in every fight): the
+        // results screen held 1,100 sprites early in the forty-seventh run and 6,400 by its last DLC fight, the player's
+        // memory 118 -> 167 MB and the textures' room ~200 -> ~150 MB.
+        static readonly System.Runtime.CompilerServices.ConditionalWeakTable<object, HashSet<int>> warnedParams =
+            new System.Runtime.CompilerServices.ConditionalWeakTable<object, HashSet<int>>();
+        static bool Warned(object controller, int id) => warnedParams.GetValue(controller, _ => new HashSet<int>()).Add(id);
         public static void UnityEngine_Animator__SetFloatID(Animator self, int id, float value) { var a = Ready(self); int i = Param(a, id, null, "SetFloat"); if (i >= 0) a.Floats[i] = value; }
         public static void UnityEngine_Animator__SetFloatString(Animator self, string name, float value) => UnityEngine_Animator__SetFloatID(self, (int)Crc32(name ?? ""), value);
         public static void UnityEngine_Animator__SetFloatIDDamp(Animator self, int id, float value, float dampTime, float deltaTime)

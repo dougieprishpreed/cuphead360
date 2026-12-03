@@ -112,8 +112,10 @@ typedef struct ch360_frame {
     const ch360_vertex* vertices;
     unsigned vertex_count;
     double build_ms; /* the glue's time writing it */
-    unsigned loading; /* the game's loading screen, its hourglass faded in (the host may draw it again while the game is held up):
-                         0 if not, else 0x80000000 | the hourglass's cycle in ms << 16 | where it is in its cycle, ms */
+    unsigned loading; /* the game's loading screen (the host may draw it again while the game is held up): 0 if not, else
+                         0x80000000 | its kind << 28 (0 the hourglass, 1 black with the film grain, 2 the hourglass
+                         fading: shown, not kept) | its cycle in ms << 16 (12 bits) | where it is in its cycle, ms;
+                         0x40000000: recorded ahead, not shown (ConsoleHost.LoadingScreen) */
 } ch360_frame;
 
 /* The frame's draw list (valid during the call). */

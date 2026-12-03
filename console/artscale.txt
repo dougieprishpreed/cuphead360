@@ -49,8 +49,9 @@ dicecigarlevelsmoke 50
 # The Inkwell Hell map: its sweeping spotlights are 246 MB of frames (the map thrashed: 23-27 ms of loads a frame).
 world_4_spotlightsback 50
 world_4_spotlightsfront 50
-# Perilous Piers, 20-80 s in (the water): 133-145 / 149-180.
-platformingharborlevel 85
+# Perilous Piers, 20-80 s in (the water): 133-145 / 149-180. At 85% still 105-110 / 127-135 from 20 s to 60 s (the
+# backstroke lobster, the rocks exploding at the end: slow in the forty-seventh run): 75%, about 105 at 90%.
+platformingharborlevel 75
 # Chef Saltbaker (the forty-sixth run: slow throughout, 42 fps, 527 MB of pages read in one fight): first phase 93 / 105
 # (an ingredient's attack atlas ~56-83 of it), second 98 / 129 (the first phase's end 58, him 51), the move into the
 # third 38 / 131 (phase2_death alone 114), fourth 82 / 94. At 75%, and his second phase and that move at 70%: about

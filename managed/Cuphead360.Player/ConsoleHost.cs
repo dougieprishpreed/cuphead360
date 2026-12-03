@@ -659,13 +659,23 @@ namespace Cuphead360.Player
         static bool loaderLooked;
 
         /// <summary>
-        /// The loading screen with the hourglass faded in on a black screen (SceneLoader loading, its fader
-        /// and icon opaque): the host keeps these frames and draws them again while the game is held up
-        /// (an activation's Awakes and Starts, a full collection), so the hourglass keeps turning. 0 if not;
-        /// else 0x80000000 | the hourglass animation's cycle in ms &lt;&lt; 16 (under 16384) | where it is in it, ms
-        /// (the host draws the kept frame nearest where the animation would be; 0 for the cycle if it isn't
-        /// known); 0x40000000 marks a frame recorded ahead, not shown (RecordHourglass).
+        /// The loading screen: SceneLoader loading with its fader opaque and in its Black state (not the iris
+        /// closing or opening). The host keeps these frames and draws them again while the game is held up (an
+        /// activation's Awakes and Starts, a full collection), so the screen keeps moving. 0 if not; else
+        /// 0x80000000 | the kind &lt;&lt; 28 | a cycle in ms &lt;&lt; 16 (under 4096; 0: not known) | where the frame is in it,
+        /// ms; 0x40000000 marks a frame recorded ahead, not shown (RecordHourglass). Kinds (main.cpp keeps a set
+        /// of frames for each kind and look, from one load to the next):
+        ///   0 the hourglass on black, opaque: its animation's cycle (the host draws the kept frame nearest where
+        ///     the animation would be);
+        ///   1 black, no hourglass to see (none, or not faded in yet): the film grain and crackle, on BlackCycle by
+        ///     the clock. King Dice's rooms, the King's Leap and the results screen load behind this one, and every
+        ///     load starts on it: SceneLoader.load_cr's GC.Collect and the unloads come on the hourglass's first
+        ///     frame of fading in, and those 1-3 s hold-ups showed a still screen (the forty-seventh run);
+        ///   2 the hourglass fading in or out: drawn, not kept (the host draws the hourglass's kept frames through
+        ///     a hold-up, the black ones if it has none).
         /// </summary>
+        public const uint KindHourglass = 0, KindBlack = 1, KindFading = 2;
+        const uint BlackCycle = 2048;
         static uint LoadingScreen()
         {
             if (!loaderLooked)
@@ -685,20 +695,28 @@ namespace Cuphead360.Player
             if (inst == null) return 0;
             var icon = loaderIcon.GetValue(inst) as UnityEngine.UI.Graphic;
             var fader = loaderFader.GetValue(inst) as UnityEngine.UI.Graphic;
-            // The black fader up, with the hourglass on it or none at all: King Dice's casino and the King's Leap load
-            // their rooms behind a plain black screen, which froze (its film grain and crackle stopped) until the room
-            // came; now its frames are kept and drawn again through the hold-ups as the hourglass's are.
             if (fader == null || fader.color.a < 0.99f) return 0;
+            // The iris (Iris_In closing over the scene, Iris_Out opening on the next) keeps the fader opaque: only its
+            // Black state is a black screen.
+            var faderAnimator = fader.GetComponent<Animator>();
+            if (faderAnimator != null && faderAnimator.isActiveAndEnabled
+                && (!faderAnimator.GetCurrentAnimatorStateInfo(0).IsName("Black") || faderAnimator.IsInTransition(0))) return 0;
             bool iconShown = icon != null && icon.isActiveAndEnabled;
-            if (iconShown && icon.color.a < 0.99f) return 0;
-            uint state = 0x80000000u;
-            var animator = iconShown ? icon.GetComponent<Animator>() : null;
+            float iconAlpha = iconShown ? icon.color.a : 0f;
+            if (iconAlpha <= 0.02f)
+            {
+                long ms = System.Diagnostics.Stopwatch.GetTimestamp() * 1000 / System.Diagnostics.Stopwatch.Frequency;
+                return 0x80000000u | KindBlack << 28 | BlackCycle << 16 | (uint)(ms % BlackCycle);
+            }
+            uint kind = iconAlpha < 0.99f ? KindFading : KindHourglass;
+            uint state = 0x80000000u | kind << 28;
+            var animator = icon.GetComponent<Animator>();
             if (animator != null && animator.isActiveAndEnabled)
             {
                 var info = animator.GetCurrentAnimatorStateInfo(0);
                 float speed = Math.Abs(info.speed * info.speedMultiplier);
                 float cycle = speed > 0f ? info.length / speed * 1000f : 0f;
-                if (cycle >= 1f && cycle < 16384f)
+                if (cycle >= 1f && cycle < 4096f)
                 {
                     float at = info.normalizedTime - (float)Math.Floor(info.normalizedTime);
                     state |= (uint)cycle << 16 | (uint)(at * cycle) & 0xFFFF;
@@ -872,8 +890,8 @@ namespace Cuphead360.Player
         static void Draw(List<RenderList.View> views)
         {
             uint state = LoadingScreen();
-            uint cycle = (state >> 16) & 0x3FFF;
-            if (state != 0 && cycle != 0 && !managedDraw)
+            uint cycle = (state >> 16) & 0xFFF;
+            if (state != 0 && (state >> 28 & 3) == KindHourglass && cycle != 0 && !managedDraw)
             {
                 long now = System.Diagnostics.Stopwatch.GetTimestamp();
                 if (hourglassFrom == 0 || cycle != hourglassCycle)
@@ -892,7 +910,7 @@ namespace Cuphead360.Player
                 {
                     if (!ReferenceEquals(icon.sprite, sprite)) { icon.sprite = sprite; Cuphead360.Engine.UI.WillRender(); views = RenderList.Build(); }
                     animator.Play(0, 0, fraction);   // 0: the current state
-                    state = 0x80000000u | cycle << 16 | (uint)(fraction * cycle) & 0xFFFF;
+                    state = 0x80000000u | KindHourglass << 28 | cycle << 16 | (uint)(fraction * cycle) & 0xFFFF;
                 }
             }
             else hourglassFrom = 0;
@@ -911,8 +929,8 @@ namespace Cuphead360.Player
 
         static void RecordHourglass(uint state, List<RenderList.View> drawn)
         {
-            uint cycle = (state >> 16) & 0x3FFF;
-            if (state == 0 || cycle == 0) { hourglassRecorded = -1; return; }
+            uint cycle = (state >> 16) & 0xFFF;
+            if (state == 0 || (state >> 28 & 3) != KindHourglass || cycle == 0) { hourglassRecorded = -1; return; }
             if (hourglassRecorded >= HourglassSlots || managedDraw) return;
             int items = 0;
             foreach (var v in drawn) items += v.Items.Count;
@@ -930,7 +948,7 @@ namespace Cuphead360.Player
                 if (sprite == null) { hourglassRecorded = HourglassSlots; break; }
                 icon.sprite = sprite;
                 Cuphead360.Engine.UI.WillRender();
-                DrawFrame(RenderList.Build(), 0xC0000000u | cycle << 16 | (uint)(fraction * cycle));
+                DrawFrame(RenderList.Build(), 0xC0000000u | KindHourglass << 28 | cycle << 16 | (uint)(fraction * cycle));
             }
             icon.sprite = shown;
         }
