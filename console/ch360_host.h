@@ -154,6 +154,9 @@ void ch360_plat_texture_first(int id);
  * screen after every other ask, its room only from the scene before's pages; not drawn yet, the first to give way.
  * -1: a new scene. */
 void ch360_plat_texture_warm(int id);
+/* The scene's read-ahead age in play (GameData/readahead.txt "age <scene> <frames>"): it makes room from pages not drawn
+ * for that many frames (180 otherwise; under the loading screen always 180). 0: the default. */
+void ch360_plat_texture_age(int frames);
 /* Textures being read or waiting to be (the loader's jobs and the read-ahead asked for): the boot's hold. */
 int ch360_plat_textures_pending(void);
 /* A new scene's read-ahead begins (1: what the last frames didn't draw counts as old, room made from it) or ends

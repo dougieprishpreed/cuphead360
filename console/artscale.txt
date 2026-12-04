@@ -37,8 +37,11 @@ dragonlevel 75
 dragonlevel_bg 60
 dragonlevel_rain 50
 # The Devil: first phase 114 / 141 (devillevelp1 66, smoke 44), his hands 110 / 130 (devillevelp3 84).
+# 2026-12-04: his third phase's atlas comes in one burst, 46 MB of new pages within 8 s (the simulation's clusters,
+# work/t58/bursts.py, with the read-ahead's age 30 and the warm start at the console's 40 MB): frames over 8 ms late at
+# 170 / 190 / 210 MB 166 / 83 / 59 at 75%, 92 / 47 / 36 at 65% (71 / 38 / 34 at 60%).
 devillevelp1 75
-devillevelp3 75
+devillevelp3 65
 bg_devil_smoke 50
 # Moonshine Mob's anteater and boss (phase 3's art only): 118-132 / 123-159.
 rumrunners_phase3 70

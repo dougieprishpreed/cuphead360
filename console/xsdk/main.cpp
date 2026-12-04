@@ -679,11 +679,13 @@ private:
     std::deque<std::pair<int, unsigned> > warm_backlog_;
     unsigned warm_rank_next_, warm_asked_, warm_read_, warm_gen_, warm_room_pages_;
     unsigned scene_begin_frame_;   // the frame the last scene's read-ahead began (scene_read_ahead): older is the scene before's
+    bool scene_report_due_;        // memory_report at the scene's first frame of play
     size_t warm_bytes_;
     bool warm_open_, warm_closed_;
     void warm_report(const char* why);
     size_t release_for_first(size_t want);
     size_t release_for_warm(size_t want);
+    void memory_report();
     // Items drawn without their texture (not loaded when the frame drew: retried later, failed, or no room for its
     // load), since the last HOST line; each texture named once in the log.
     unsigned without_items_, without_named_;
@@ -1890,6 +1892,7 @@ void Renderer::start_loader() {
     warm_rank_next_ = warm_asked_ = warm_read_ = warm_room_pages_ = 0;
     warm_gen_ = 1;
     scene_begin_frame_ = 0;
+    scene_report_due_ = false;
     warm_bytes_ = 0;
     warm_open_ = warm_closed_ = false;
     without_items_ = without_named_ = 0;
@@ -2118,6 +2121,13 @@ void Renderer::first(int id) {
 // pages always filled the console's memory (25-30 MB free, the floor 24); the simulation had begun each level empty.
 // -1: a new scene. The asks come in one go (learn_begin); the next frame's feed takes them.
 const size_t WARM_RESERVE = 16u << 20;
+// The scene's read-ahead age in play (ch360_plat_texture_age, readahead.txt "age <scene> <frames>"); 0: AHEAD_AGE. The
+// heaviest levels' recent pages were all drawn within AHEAD_AGE: the read-ahead had asked in time and waited, held back
+// (the forty-ninth run: 484 of Glumstone's waits, 341 of Saltbaker's), until the frame read the page itself.
+// tools/readahead_sim.py, age 30, at 170 / 190 / 210 MB: Glumstone 51 / 32 / 18 -> 38 / 23 / 13, Saltbaker (its warm start
+// at the console's 40 MB) 129 / 88 / 70 -> 95 / 78 / 70, the Devil 203 / 111 / 74 -> 166 / 83 / 59, Djimmi unchanged.
+// Under the loading screen it stays AHEAD_AGE: the scene's own asks wait there for frames to draw them.
+volatile unsigned g_ahead_age = 0;
 void Renderer::warm(int id) {
     if (id < 0) {
         if (warm_open_) warm_report("a new scene");
@@ -2153,18 +2163,40 @@ static bool player_art(const std::string& key) {
         || key.find("bundles_atlas_weapon") != std::string::npos;
 }
 
+// What the textures hold at a scene's first frame of play, by why each page is there (once a scene): the forty-ninth
+// run's warm starts got 23-64 MB of a level's ~190, and the log didn't say what held the rest.
+void Renderer::memory_report() {
+    size_t first = 0, warm = 0, mine = 0, mine_player = 0, old_player = 0, old = 0, kept = 0;
+    for (size_t i = 0; i < textures_.size(); ++i) {
+        const Tex& t = textures_[i];
+        if (!t.image) continue;
+        if (t.pinned || t.key.empty()) kept += t.bytes;
+        else if (t.first_wanted && frame_no_ <= first_until_) first += t.bytes;
+        else if (t.warm_gen == warm_gen_) warm += t.bytes;
+        else if (t.last_used + 3 >= scene_begin_frame_) (player_art(t.key) ? mine_player : mine) += t.bytes;
+        else (player_art(t.key) ? old_player : old) += t.bytes;
+    }
+    unsigned free_mb, total_mb;
+    memory_mb(&free_mb, &total_mb);
+    logf("HOST textures at the scene's start: %u MB: first seconds' %u, warm start's %u, its other asks %u and the player's "
+         "%u, the scene before's player art %u and other pages %u, kept or made at run time %u; %u MB free",
+         (unsigned)(texture_bytes_ >> 20), (unsigned)(first >> 20), (unsigned)(warm >> 20), (unsigned)(mine >> 20),
+         (unsigned)(mine_player >> 20), (unsigned)(old_player >> 20), (unsigned)(old >> 20), (unsigned)(kept >> 20), free_mb);
+}
+
 // Room for the warm start: the scene before's pages only, those this scene hasn't asked for or drawn: scene_read_ahead
 // made every page the last frames didn't draw old as the load's read-ahead began, and the new scene's asks made its own
-// recent again (however long the hold, a page used since that frame is never taken), the oldest first. Never this
-// scene's warm or first seconds' pages, nor the player's art.
+// recent again (however long the hold, a page used since that frame is never taken), the oldest first; the player's art
+// last (until the forty-ninth run never: the warm start then had 23-64 MB; the read-ahead keeping the player's art
+// was worse in the simulation, p8/p9). Never this scene's warm or first seconds' pages, nor its asks (its player's kit).
 size_t Renderer::release_for_warm(size_t want) {
     std::vector<std::pair<unsigned long long, size_t> > order;
     for (size_t i = 0; i < textures_.size(); ++i) {
         const Tex& t = textures_[i];
         unsigned credit = (t.reloads < RELOAD_CAP ? t.reloads : RELOAD_CAP) * RELOAD_CREDIT;
         if (t.image && !t.key.empty() && !t.pinned && t.warm_gen != warm_gen_ && t.last_used + AHEAD_AGE + credit < scene_begin_frame_
-            && !(t.first_wanted && frame_no_ <= first_until_) && !player_art(t.key))
-            order.push_back(std::make_pair(give_way(t, t.last_used + credit), i));
+            && !(t.first_wanted && frame_no_ <= first_until_))
+            order.push_back(std::make_pair(give_way(t, t.last_used + credit) + (player_art(t.key) ? (1ull << 40) : 0), i));
     }
     std::sort(order.begin(), order.end());
     size_t freed = 0;
@@ -2248,6 +2280,7 @@ void Renderer::fill(int id) {
 void Renderer::scene_read_ahead(bool begin) {
     if (begin) {
         scene_begin_frame_ = frame_no_;
+        scene_report_due_ = true;
         // the scene before's pages are no longer kept for it (least recently used go first as the new one fills)
         for (size_t i = 0; i < textures_.size(); ++i) textures_[i].scene_kept = false;
         fill_asked_ = fill_kept_ = fill_dropped_ = 0;
@@ -2268,6 +2301,8 @@ void Renderer::feed_prefetch() {
     if (first_backlog_.empty() && pre_backlog_.empty() && soft_backlog_.empty() && warm_backlog_.empty() && !fill_open_ && !first_open_) return;
     unsigned free_mb, total_mb;
     memory_mb(&free_mb, &total_mb);   // once: the jobs queued below count through load_bytes_
+    // the read-ahead's age: the scene's in play (readahead.txt), AHEAD_AGE under the loading screen
+    const unsigned pre_age = (g_log_loading || hold_feed_ || !g_ahead_age) ? AHEAD_AGE : g_ahead_age;
     if (!first_backlog_.empty() && frame_no_ > first_until_) {
         logf("HOST first seconds' pages: %u of %u still not read %u frames into the scene: left to the read-ahead",
              (unsigned)first_backlog_.size(), first_asked_, FIRST_FRAMES);
@@ -2310,18 +2345,19 @@ void Renderer::feed_prefetch() {
             continue;
         }
         if (pre_bytes_ > (8u << 20)) goto fill;
-        // Room from textures not drawn for a while; none, and the read-ahead waits. (It needed 48 MB free
+        // Room from textures not drawn for a while (AHEAD_AGE frames, or the scene's age in play: readahead.txt's "age"
+        // lines); none, and the read-ahead waits. (It needed 48 MB free
         // above the floor and the set under 3/4 of the budget: in the levels, 37-43 MB free, it never ran,
         // and every page coming into view was read while its frame waited: the twentieth run's hitches.)
         size_t want = texture_bytes_ + load_bytes_ + PAGE_MAX;
-        if (want > TEXTURE_BUDGET && (release_aged(want - TEXTURE_BUDGET, AHEAD_AGE), texture_bytes_ + load_bytes_ + PAGE_MAX > TEXTURE_BUDGET)) goto fill;
+        if (want > TEXTURE_BUDGET && (release_aged(want - TEXTURE_BUDGET, pre_age), texture_bytes_ + load_bytes_ + PAGE_MAX > TEXTURE_BUDGET)) goto fill;
         // As much free memory as a drawn texture's load leaves (make_image: the floor and its page), what is being
         // read counted in. 8 MB more before the thirty-eighth run: free sat at 29-38 MB in the levels, the read-ahead
         // waited at 36 while the frames' own loads took the same memory, and those were the hitches (FF 64 textures
         // on demand and 122 read again, Hilda 66 and 91).
         unsigned need_mb = MEMORY_FLOOR_MB + (unsigned)(load_bytes_ >> 20) + (unsigned)(PAGE_MAX >> 20);
         if (free_mb < need_mb) {
-            if (!release_aged((size_t)(need_mb - free_mb) << 20, AHEAD_AGE)) {
+            if (!release_aged((size_t)(need_mb - free_mb) << 20, pre_age)) {
                 held_ahead(free_mb);
                 goto fill;
             }
@@ -2703,6 +2739,10 @@ void Renderer::frame(const ch360_frame* f) {
     take_asks();
     take_loads();
     feed_prefetch();
+    if (scene_report_due_ && !(g_log_loading || hold_feed_)) {
+        scene_report_due_ = false;
+        memory_report();
+    }
 
     // Pass 1: which items meet their view (the glue worked out their boxes;
     // the scissor would clip the rest away: the map draws 17 MB of textures
@@ -3784,6 +3824,12 @@ extern "C" void ch360_plat_texture_guess(int id) {
 extern "C" void ch360_plat_texture_first(int id) {
     ask(id, 3, NULL);
 }
+extern "C" void ch360_plat_texture_age(int frames) {
+    unsigned age = frames > 0 ? (unsigned)frames : 0;
+    if (age && age != g_ahead_age) logf("HOST read-ahead age in play: %u frames (readahead.txt)", age);
+    g_ahead_age = age;
+}
+
 extern "C" void ch360_plat_texture_warm(int id) {
     ask(id, 4, NULL);
 }

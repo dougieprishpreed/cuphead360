@@ -315,6 +315,11 @@ void ch360_plat_texture_warm(int id) {
     if (drawn_trace) fprintf(drawn_trace, "W %ld %d\n", frame_no, id);
 }
 
+/* The scene's read-ahead age (readahead.txt "age" lines): printed when a scene sets one (the console's renderer uses it). */
+void ch360_plat_texture_age(int frames) {
+    if (frames > 0) printf("[host] read-ahead age in play: %d frames\n", frames);
+}
+
 /* A scene's first seconds' page (its learned list, read under the hold on the console): traced ("A frame id 3"), and
  * counted (CH360_TRACE_PREFETCH=1 names them). */
 static unsigned first_asked;

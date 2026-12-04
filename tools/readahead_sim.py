@@ -415,12 +415,17 @@ class Sim:
                         # the warm start: the level's own learned pages, in order, decoded into free room under the hold
                         # (the hold waits for them; nothing is let go for them)
                         free = self.room - (self.a.reserve << 20)
+                        # --warm-cap: at most this many MB (the console's warm start got 23-64 MB in the forty-ninth
+                        # run: the player's art and the load's asks hold the rest of its memory)
+                        cap = (getattr(self.a, 'warm_cap', 0) or 0) << 20
+                        got = 0
                         for lf, i in (self.warm_list if self.policy == 'p7' else self.learned):
                             p = self.pages.get(i)
                             if p is None or p.res:
                                 continue
-                            if self.bytes + p.bytes > free:
+                            if self.bytes + p.bytes > free or (cap and got + p.bytes > cap):
                                 continue
+                            got += p.bytes
                             p.res = True
                             self.res.add(i)
                             self.bytes += p.bytes

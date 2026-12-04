@@ -51,3 +51,13 @@ warm scene_level_slime  # Slime at 170/190/210 MB: 20 -> 20, 20 -> 20, 20 -> 19
 warm scene_level_snow_cult  # SnowCult at 170/190/210 MB: 23 -> 22, 18 -> 17, 17 -> 10
 warm scene_level_tutorial  # Tutorial at 170/190/210 MB: 0 -> 0, 0 -> 0, 0 -> 0
 warm scene_level_veggies  # Veggies at 170/190/210 MB: 4 -> 3, 4 -> 3, 4 -> 3
+
+# The read-ahead's age in play: "age <scene> <frames>" lets it make room from pages not drawn for that many frames (180
+# otherwise; under the loading screen always 180). In the heaviest levels every recent page was drawn within three
+# seconds: the read-ahead asked in time and waited, held back, until the frame read the page itself (the forty-ninth
+# run: 484 of Glumstone's waits, 341 of Saltbaker's). tools/readahead_sim.py (work/t58/bursts.py --ages; Saltbaker and
+# the Devil with their warm start capped at the 40 MB the console's got), frames over 8 ms late at 170/190/210 MB, age
+# 180 -> 30 (shorter ages gained nothing more; Djimmi unchanged at any age). Only these levels until the user's runs say.
+age scene_level_old_man 30  # Glumstone (no warm start): 51 -> 38, 32 -> 23, 18 -> 13
+age scene_level_saltbaker 30  # Saltbaker: 129 -> 95, 88 -> 78, 70 -> 70
+age scene_level_devil 30  # the Devil: 203 -> 166, 111 -> 83, 74 -> 59

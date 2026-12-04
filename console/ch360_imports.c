@@ -1246,14 +1246,18 @@ static void learn_add(unsigned frame, const char* key, int id) {
     learned_n++;
 }
 
-/* ---- the warm start (GameData/readahead.txt) ----
+/* ---- the warm start and the read-ahead's age (GameData/readahead.txt) ----
  * "warm <scene>" lines name the scenes whose learned list's own art is read under the loading screen, in the list's
- * order, into the room the scene before's pages leave (ch360_plat_texture_warm); the player's art (the player, chalice and weapon atlases: whose pages
- * depend on who plays and what they carry) is left to the read-ahead. A readahead.txt next to default.xex adds lines
- * ("warm <scene>", or "nowarm <scene>" to leave one out). tools/stage_console.py stages console/readahead.txt. */
+ * order, into the room the scene before's pages leave (ch360_plat_texture_warm); the player's art (the player, chalice
+ * and weapon atlases: whose pages depend on who plays and what they carry) is left to the read-ahead. "age <scene> <n>"
+ * lines let the read-ahead make room in that scene's play from pages not drawn for n frames (ch360_plat_texture_age;
+ * otherwise 180): the heaviest levels, whose recent pages were all drawn within three seconds. A readahead.txt next to
+ * default.xex adds lines ("warm <scene>", "nowarm <scene>", "age <scene> <n>"; age 0: the default).
+ * tools/stage_console.py stages console/readahead.txt. */
 #define WARM_SCENES 128
 static char warm_scenes[WARM_SCENES][64];
 static unsigned char warm_on[WARM_SCENES];
+static unsigned warm_age[WARM_SCENES];
 static unsigned warm_n, warm_read_done;
 
 static void warm_read(const char* path) {
@@ -1262,22 +1266,28 @@ static void warm_read(const char* path) {
     if (f == NULL) return;
     while (fgets(line, sizeof(line), f) != NULL) {
         char word[16], name[64];
-        unsigned i;
+        unsigned i, frames = 0;
+        int n;
         char* hash = strchr(line, '#');
         if (hash != NULL) *hash = 0;
-        if (sscanf(line, "%15s %63s", word, name) != 2) continue;
-        if (strcmp(word, "warm") != 0 && strcmp(word, "nowarm") != 0) continue;
+        n = sscanf(line, "%15s %63s %u", word, name, &frames);
+        if (n < 2) continue;
+        if (strcmp(word, "warm") != 0 && strcmp(word, "nowarm") != 0 && (strcmp(word, "age") != 0 || n != 3)) continue;
         for (i = 0; i < warm_n && strcmp(warm_scenes[i], name) != 0; i++) {}
         if (i == warm_n) {
             if (warm_n == WARM_SCENES) continue;
             strcpy(warm_scenes[warm_n++], name);
+            warm_on[i] = 0;
+            warm_age[i] = 0;
         }
-        warm_on[i] = strcmp(word, "warm") == 0;
+        if (strcmp(word, "age") == 0) warm_age[i] = frames;
+        else warm_on[i] = strcmp(word, "warm") == 0;
     }
     fclose(f);
 }
 
-static int warm_scene(const char* scene) {
+/* The scene's line: its index in the table, or -1. */
+static int warm_find(const char* scene) {
     unsigned i;
     if (!warm_read_done) {
         char path[768];
@@ -1288,8 +1298,18 @@ static int warm_scene(const char* scene) {
         warm_read(path);
     }
     for (i = 0; i < warm_n; i++)
-        if (strcmp(warm_scenes[i], scene) == 0) return warm_on[i];
-    return 0;
+        if (strcmp(warm_scenes[i], scene) == 0) return (int)i;
+    return -1;
+}
+
+static int warm_scene(const char* scene) {
+    int i = warm_find(scene);
+    return i >= 0 && warm_on[i];
+}
+
+static unsigned scene_age(const char* scene) {
+    int i = warm_find(scene);
+    return i >= 0 ? warm_age[i] : 0;
 }
 
 static int learn_player_art(const char* key) {
@@ -1309,6 +1329,7 @@ static void learn_begin(const char* scene) {
     if (scene == NULL || !scene[0] || strcmp(scene, "scene_load_helper") == 0 || strlen(scene) >= sizeof(learn_scene)) return;
     ch360_plat_texture_first(-1);   /* the scene before's first pages no longer kept for it */
     ch360_plat_texture_warm(-1);
+    ch360_plat_texture_age((int)scene_age(scene));   /* its read-ahead's age in play (readahead.txt; 0: the default) */
     strcpy(learn_scene, scene);
     snprintf(path, sizeof(path), "%s/learned/%s.txt", learn_root, scene);
     f = fopen(path, "rb");
