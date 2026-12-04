@@ -1072,8 +1072,8 @@ namespace Cuphead360.Player
             // A sprite mask writes the stencil only: mode 7 (its sprite's alpha against the cutoff in the tint);
             // a blit has its own mode.
             uint mode = it.Effect >= 0 ? (uint)it.Effect : it.Kind == "mask" ? 7u : lastMode;
-            var tint = it.Tint;
             bool blend = mode >= 1 && mode <= 3;
+            var tint = blend ? Effects.BlendColor(it.Tint, ms, (int)mode) : it.Tint;
             var f = (float*)a;
             a[26] = a[27] = -1;
             f[28] = f[29] = f[30] = 0f;
@@ -1198,8 +1198,9 @@ namespace Cuphead360.Player
             if (it.Texture is RenderTexture || Effects.ModeOf(it) >= Effects.KnightGlow) return false;
             int tex = -1;
             if (it.Texture != null && (tex = TextureId(it.Texture)) < 0) return false;   // not drawable
-            uint mode = (uint)Effects.ModeOf(MaterialState.Of(it.Material)?.Shader);
-            var tint = it.Tint;
+            var ms = MaterialState.Of(it.Material);
+            uint mode = (uint)Effects.ModeOf(ms?.Shader);
+            var tint = Effects.BlendColor(it.Tint, ms, (int)mode);
             I32(tex); U32(mode);
             F32(tint.r); F32(tint.g); F32(tint.b); F32(tint.a);
             U32((uint)n);

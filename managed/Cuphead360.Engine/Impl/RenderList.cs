@@ -1548,7 +1548,8 @@ namespace Cuphead360.Engine
                               .Append(",\"name\":").Append(S(Tree.Str(t2.Tree, "m_Name"))).Append(",\"size\":[").Append(Icalls.TextureWidth(it.Tex2)).Append(',').Append(Icalls.TextureHeight(it.Tex2)).Append("]}");
                     }
                     if (it.SpriteStencil != 0) sb.Append(",\"spriteStencil\":").Append(it.SpriteStencil);
-                    sb.Append(",\"tint\":[").Append(F(it.Tint.r)).Append(',').Append(F(it.Tint.g)).Append(',').Append(F(it.Tint.b)).Append(',').Append(F(it.Tint.a)).Append(']')
+                    var tc = Effects.BlendColor(it.Tint, ms, mode);   // the colour the hosts draw with (SpriteBlendDynamic's _Amount)
+                    sb.Append(",\"tint\":[").Append(F(tc.r)).Append(',').Append(F(tc.g)).Append(',').Append(F(tc.b)).Append(',').Append(F(tc.a)).Append(']')
                       .Append(",\"layer\":").Append(it.Layer).Append(",\"order\":").Append(it.Order).Append(",\"depth\":").Append(F(it.Depth));
                     sb.Append(",\"xy\":[");
                     if (it.Screen != null)

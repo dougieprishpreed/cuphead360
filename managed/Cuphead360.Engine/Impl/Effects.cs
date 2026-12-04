@@ -116,8 +116,34 @@ namespace Cuphead360.Engine
             else if (shader == "Sprites/BishopDarkness") mode = Darkness;
             else if (shader == "Cuphead/Sprites/FastBlurSprites") mode = BlurSprite;
             else if (passModes.TryGetValue(shader, out int pm)) mode = pm;
+            if (shader.StartsWith("Cuphead/SpriteBlendDynamic/")) faded.Add(sh);
             modes[sh] = mode;
             return mode;
+        }
+
+        /// <summary>The Cuphead/SpriteBlendDynamic shaders: modes 1-3 faded by the material's _Amount.</summary>
+        static readonly HashSet<Shader> faded = new HashSet<Shader>(ReferenceEqualityComparer.Instance as IEqualityComparer<Shader>);
+
+        /// <summary>
+        /// The colour a sprite in modes 1-3 blends with. The game's SpriteBlendDynamic programs fade the blend by
+        /// the material's _Amount, lerp(texel, blend(texel, colour), _Amount). Each blend is linear in the colour,
+        /// so that is the full blend with the colour moved toward the blend's identity by _Amount: black for Screen,
+        /// white for Multiply, grey for Overlay (the hosts' shaders and batches stay as they are). The bosses' hit
+        /// flash is HitFlash's pale blue on mat_boss_screen_10 to _100 (_Amount 0.1 to 1).
+        /// </summary>
+        public static Color BlendColor(Color tint, MaterialState ms, int mode)
+        {
+            var sh = ms?.Shader;
+            if (sh == null || mode < ScreenBlend || mode > OverlayBlend) return tint;
+            if (!modes.ContainsKey(sh)) ModeOf(sh);
+            if (!faded.Contains(sh)) return tint;
+            float a = Mathf.Clamp01(F(ms, amountId, 1f));
+            if (a == 1f) return tint;
+            float id = mode == ScreenBlend ? 0f : mode == Multiply ? 1f : 0.5f;
+            tint.r = id + a * (tint.r - id);
+            tint.g = id + a * (tint.g - id);
+            tint.b = id + a * (tint.b - id);
+            return tint;
         }
 
         /// <summary>An item's draw mode: its fixed effect (blits), a sprite mask, or its material's shader's.</summary>

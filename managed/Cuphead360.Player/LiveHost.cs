@@ -907,8 +907,8 @@ void main() {
             // UI graphics: the canvas alpha fades blend-mode materials too (Unity folds it into the vertex alpha).
             if (it.Kind == "ui" && mode >= 1 && mode <= 3)
                 for (int i = 0; i < n; i++) col[i * 4 + 3] = (byte)(col[i * 4 + 3] * Mathf.Clamp01(tint.a));
-            if (mode == 1 || mode == 2 || mode == 3) glUniform4f(uTint, tint.r, tint.g, tint.b, tint.a);
-            else glUniform4f(uTint, tint.r, tint.g, tint.b, tint.a);
+            if (mode == 1 || mode == 2 || mode == 3) tint = Effects.BlendColor(tint, MaterialState.Of(it.Material), mode);
+            glUniform4f(uTint, tint.r, tint.g, tint.b, tint.a);
             glUniform1i(uMode, mode);
             glBindTexture(GL_TEXTURE_2D, tex);
             var st = it.Stencil;
