@@ -110,9 +110,13 @@ namespace Cuphead360.Engine
             public Texture Tex2;
             // Arrays this item fills, kept for its next use from the pool.
             internal Vector2[] OwnScreen, OwnUv;
+            internal Color32[] OwnColors;
+            internal int[] OwnTriangles;
 
             internal Vector2[] ScreenOf(int n) => OwnScreen != null && OwnScreen.Length == n ? OwnScreen : OwnScreen = new Vector2[n];
             internal Vector2[] UvOf(int n) => OwnUv != null && OwnUv.Length == n ? OwnUv : OwnUv = new Vector2[n];
+            internal Color32[] ColorsOf(int n) => OwnColors != null && OwnColors.Length == n ? OwnColors : OwnColors = new Color32[n];
+            internal int[] TrianglesOf(int n) => OwnTriangles != null && OwnTriangles.Length == n ? OwnTriangles : OwnTriangles = new int[n];
         }
 
         // The lists, items and their vertex arrays are kept from frame to frame
@@ -1220,8 +1224,54 @@ namespace Cuphead360.Engine
             it.Depth = depth; it.GoLayer = sr.GameObject.Layer;
             it.SpriteStencil = sr.MaskInteraction == SpriteMaskInteraction.VisibleInsideMask ? Item.MaskInside
                 : sr.MaskInteraction == SpriteMaskInteraction.VisibleOutsideMask ? Item.MaskOutside : 0;
+            var mat = it.Material;
+            if (mat != null && !ReferenceEquals(mat, defaultSpriteMaterial))
+            {
+                if (!ReferenceEquals(mat, lastMaterial) || lastMaterialFrame != Clock.FrameCount)
+                {
+                    var sh = MaterialState.Of(mat)?.Shader;
+                    lastMaterial = mat; lastMaterialFrame = Clock.FrameCount;
+                    lastMaterialMode = Effects.ModeOf(sh); lastMaterialOutside = Effects.OutsideMasks(sh);
+                    if (sh != null && lastMaterialMode == Effects.Sprite && Objects.Of(sh)?.Name == "Sprites/Default") defaultSpriteMaterial = mat;
+                }
+                if (lastMaterialOutside && it.SpriteStencil == 0) it.SpriteStencil = Item.MaskOutside;
+                if (lastMaterialMode == Effects.KitchenPlayer)
+                {
+                    KitchenMaskUv(it, info.Vertices, m, sr.FlipX, sr.FlipY);
+                    return it;   // whole (its colours are per vertex of the sprite, not of a strip)
+                }
+            }
             if (mapped && !inside && tex != null && Sprites.StripsOf(info) is Sprites.Strip[] strips) return Strips(it, strips, xf.Pixel);
             return it;
+        }
+
+        // The sprites' material looked up once a run of sprites with the same one (most share Unity's default).
+        static Material lastMaterial, defaultSpriteMaterial;
+        static int lastMaterialFrame = -1, lastMaterialMode;
+        static bool lastMaterialOutside;
+
+        /// <summary>
+        /// Sprites/KitchenBasementPlayer samples its mask at the vertex's world position, (x - 2370, y + 575) times
+        /// 0.000845 (the game's program). The hosts take that uv from the vertex colours, which the program doesn't
+        /// use: u and v from -0.5 to 1.5 in 16 bits each (red and green, blue and alpha, high byte first; each byte
+        /// interpolates linearly, so the 16-bit value does). The mask itself is Tex2.
+        /// </summary>
+        static void KitchenMaskUv(Item it, Vector2[] verts, in Matrix4x4 m, bool flipX, bool flipY)
+        {
+            var cols = it.ColorsOf(verts.Length);
+            for (int i = 0; i < verts.Length; i++)
+            {
+                var v = verts[i];
+                if (flipX) v.x = -v.x;
+                if (flipY) v.y = -v.y;
+                var w = m.MultiplyPoint3x4(new Vector3(v.x, v.y, 0));
+                int u = (int)Math.Round(Mathf.Clamp01(((w.x - 2370f) * 0.000845f + 0.5f) * 0.5f) * 65535f);
+                int t = (int)Math.Round(Mathf.Clamp01(((w.y + 575f) * 0.000845f + 0.5f) * 0.5f) * 65535f);
+                cols[i] = new Color32((byte)(u >> 8), (byte)u, (byte)(t >> 8), (byte)t);
+            }
+            it.Colors = cols;
+            var ms = MaterialState.Of(it.Material);
+            if (ms != null && ms.Textures.TryGetValue(Effects.MaskTexId, out var mask)) it.Tex2 = mask;
         }
 
         /// <summary>
@@ -1330,10 +1380,81 @@ namespace Cuphead360.Engine
                 it.Triangles = tris; it.Tint = ms.Vectors.TryGetValue(ColorId, out var c) ? new Color(c.x, c.y, c.z, c.w) : Color.white;
                 it.Layer = layer; it.Order = mr.SortingOrder; it.Depth = depth; it.Kind = "mesh"; it.GoLayer = mr.GameObject.Layer;
                 meshOut.Add(it);
+                if (Effects.ModeOf(ms.Shader) == Effects.TmpSdf) TmpRuns(it, ms, mesh, xf, depth, meshOut);
             }
             return meshOut;
         }
         static readonly int ColorId = ShaderProps.Id("_Color");
+
+        /// <summary>
+        /// TextMesh Pro distance-field text (Effects.TmpSdf): the game's vertex program works out each glyph's
+        /// edge from its second uv's y (the font scale times the text's lossy scale, negative when bold) and the
+        /// camera's pixels per unit. The item is split where that changes along its triangles (a <size> or <b>
+        /// tag), each part with its values in P; unused glyph slots (zero) go with the run they are in. The
+        /// material's _FaceColor rgb goes into the tint (its alpha is 1 in every text material).
+        /// </summary>
+        static void TmpRuns(Item it, MaterialState ms, MeshData mesh, in CamXform xf, float depth, List<Item> list)
+        {
+            var fc = Effects.TmpFaceColor(ms);
+            it.Tint = new Color(it.Tint.r * fc.r, it.Tint.g * fc.g, it.Tint.b * fc.b, it.Tint.a);
+            float ax = 2f, ay = 2f, w = 1f;   // the overlay: pixels are units (|P (w, h)| = 2)
+            if (xf.Has)
+            {
+                var pr = xf.Proj;
+                float pw = xf.Pixel.width, ph = xf.Pixel.height;
+                ax = Math.Abs(pr.m00 * pw + pr.m01 * ph); ay = Math.Abs(pr.m10 * pw + pr.m11 * ph);
+                if (!xf.Ortho) w = Math.Max(depth, 1e-3f);
+            }
+            var uv1 = mesh.Uv[1];
+            var tris = it.Triangles;
+            int n = tris.Length - tris.Length % 3;
+            float Key(int t) => uv1 != null && tris[t] >= 0 && tris[t] < uv1.Length ? uv1[tris[t]].y : 0f;
+            // The runs, by each triangle's first corner's scale (0: an unused glyph slot, part of the run it is in).
+            int runs = 0;
+            float key = 0f;
+            for (int t = 0; t < n; t += 3)
+            {
+                float k = Key(t);
+                if (k == 0f || k == key) continue;
+                runs++;
+                key = k;
+            }
+            it.P ??= new float[Effects.ParamCount];
+            if (runs <= 1)
+            {
+                Effects.TmpParams(ms, key == 0f ? 1f : key, ax, ay, w, it.P);
+                return;
+            }
+            // Several: each its own item over its triangles (the first is this one).
+            Item part = it;
+            int start = 0, made = 1;
+            key = 0f;
+            for (int t = 0; t <= n; t += 3)
+            {
+                float k = t < n ? Key(t) : -0f;
+                if (t < n && (k == 0f || k == key)) continue;
+                if (t < n && key == 0f) { key = k; continue; }   // the first run's (slots before it are in it)
+                var sub = part.TrianglesOf(t - start);
+                Array.Copy(tris, start, sub, 0, t - start);
+                part.Triangles = sub;
+                part.P ??= new float[Effects.ParamCount];
+                Effects.TmpParams(ms, key, ax, ay, w, part.P);
+                if (t == n) break;
+                start = t;
+                key = k;
+                var next = NewItem();
+                next.BaseName = it.BaseName; next.Suffix = it.Suffix; next.Texture = it.Texture; next.Material = it.Material;
+                next.Screen = it.Screen; next.Local = it.Local; next.Uv = it.Uv; next.Colors = it.Colors; next.Tint = it.Tint;
+                next.Layer = it.Layer; next.Order = it.Order; next.Depth = it.Depth; next.Kind = it.Kind; next.GoLayer = it.GoLayer;
+                next.Stencil = it.Stencil; next.SpriteStencil = it.SpriteStencil;
+                next.A00 = it.A00; next.A01 = it.A01; next.B0 = it.B0; next.A10 = it.A10; next.A11 = it.A11; next.B1 = it.B1;
+                list.Add(next);
+                part = next;
+                made++;
+            }
+            if (tmpSplitLogged++ < 8) Log.Line($"TMP {it.BaseName}: {made} runs of glyph sizes");
+        }
+        static int tmpSplitLogged;
 
         static List<Item> CanvasItems(NCamera cam, CamXform xf, NCanvas root)
         {
@@ -1400,6 +1521,8 @@ namespace Cuphead360.Engine
                             it.Triangles = mesh.SubMeshes[sm]; it.Tint = tint; it.Layer = layer; it.Order = order; it.Depth = d; it.Kind = "ui";
                             it.GoLayer = go.Layer; it.Stencil = StencilOf(mat);
                             list.Add(it);
+                            var ims = mat != null ? MaterialState.Of(mat) : null;
+                            if (ims != null && Effects.ModeOf(ims.Shader) == Effects.TmpSdf) TmpRuns(it, ims, mesh, xf, d, list);
                         }
                         // Pop materials draw after the children (a Mask clearing its stencil).
                         foreach (var pm in cr.PopMaterials)

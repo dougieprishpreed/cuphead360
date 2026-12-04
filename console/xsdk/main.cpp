@@ -340,10 +340,11 @@ enum { STENCIL_NONE, STENCIL_INSIDE, STENCIL_OUTSIDE, STENCIL_TESTS, STENCIL_ADD
                                                           // that value / under it
 // Blend states (Unity's factors and ops) of the game's blend and mask shaders' passes.
 enum { BLEND_PREMUL, BLEND_REPLACE, BLEND_MASK_WRITE, BLEND_MASKED0, BLEND_MASKED1, BLEND_REV_DA, BLEND_ADD_DA,
-       BLEND_REV_IDA, BLEND_ADD_IDA, BLEND_NO_COLOR, BLEND_MUL, BLEND_ADD_LIT, BLEND_REV_SUB };
+       BLEND_REV_IDA, BLEND_ADD_IDA, BLEND_NO_COLOR, BLEND_MUL, BLEND_ADD_LIT, BLEND_REV_SUB, BLEND_MULTIPLY,
+       BLEND_SCREEN, BLEND_SCREEN_RGB };
 // Their passes' fragment programs.
 enum { PF_SPRITE, PF_INV, PF_STRAIGHT, PF_SQ, PF_A, PF_CLEAR, PF_SCREEN, PF_STENCIL, PF_BLENDK, PF_BLENDM, PF_BLENDN,
-       PF_MONO, PF_BAND, PF_CAPPED, PF_HONEY, PF_ICE, PF_GRABOVL, PASS_FRAGS };
+       PF_MONO, PF_BAND, PF_CAPPED, PF_HONEY, PF_ICE, PF_GRABOVL, PF_IGNORE, PF_MULFB, PF_KITCHEN, PF_TMP, PASS_FRAGS };
 struct FxPass {
     signed char frag, blend, stencil;
     unsigned char ref;
@@ -353,10 +354,11 @@ struct FxPasses {
     int n;
     FxPass p[6];
 };
-// Items' modes 20-38 (Effects.cs): each drawn in its passes, as Unity draws
+// Items' modes 20-44 (Effects.cs): each drawn in its passes, as Unity draws
 // every pass of a sprite's shader (StencilMaskedMultiReversed's last pass
 // draws nothing and is left out).
-const FxPasses PASSES[19] = {
+const int FIRST_PASS_MODE = 20, LAST_PASS_MODE = 44;
+const FxPasses PASSES[LAST_PASS_MODE - FIRST_PASS_MODE + 1] = {
     { 1, { { PF_INV, BLEND_MASK_WRITE, STENCIL_NONE, 0 } } },                                                  // 20 AlphaMask
     { 2, { { PF_INV, BLEND_MASKED0, STENCIL_NONE, 0 }, { PF_STRAIGHT, BLEND_MASKED1, STENCIL_NONE, 0 } } },    // 21 AlphaMasked
     { 2, { { PF_SQ, BLEND_REV_IDA, STENCIL_NONE, 0 }, { PF_SPRITE, BLEND_ADD_IDA, STENCIL_NONE, 0 } } },       // 22 ..NonDestructive
@@ -383,6 +385,12 @@ const FxPasses PASSES[19] = {
     { 1, { { PF_HONEY, BLEND_REPLACE, STENCIL_NONE, 0 } } },                                                   // 36 Honey
     { 1, { { PF_ICE, BLEND_PREMUL, STENCIL_NONE, 0 } } },                                                      // 37 IceCubes
     { 1, { { PF_GRABOVL, BLEND_PREMUL, STENCIL_NONE, 0 } } },                                                  // 38 Blend Modes/Overlay
+    { 1, { { PF_IGNORE, BLEND_PREMUL, STENCIL_NONE, 0 } } },                                                   // 39 ScreenIgnoreColor
+    { 1, { { PF_MULFB, BLEND_MULTIPLY, STENCIL_NONE, 0 } } },                                                  // 40 Sprites/MultiplyBlend
+    { 1, { { PF_SPRITE, BLEND_SCREEN, STENCIL_NONE, 0 } } },                                                   // 41 Sprites/ScreenBlend
+    { 1, { { PF_SPRITE, BLEND_SCREEN_RGB, STENCIL_NONE, 0 } } },                                               // 42 Particles/Additive (Soft)
+    { 1, { { PF_KITCHEN, BLEND_PREMUL, STENCIL_NONE, 0 } } },                                                  // 43 KitchenBasementPlayer
+    { 1, { { PF_TMP, BLEND_PREMUL, STENCIL_NONE, 0 } } },                                                      // 44 TMP distance-field text
 };
 const VkFormat DEPTH_FORMAT = VK_FORMAT_D24_UNORM_S8_UINT;
 
@@ -1217,6 +1225,10 @@ bool Renderer::init() {
     pass_frags_[PF_HONEY] = module(honey_frag_spirv, HONEY_FRAG_SPIRV_BYTES);
     pass_frags_[PF_ICE] = module(ice_frag_spirv, ICE_FRAG_SPIRV_BYTES);
     pass_frags_[PF_GRABOVL] = module(grabovl_frag_spirv, GRABOVL_FRAG_SPIRV_BYTES);
+    pass_frags_[PF_IGNORE] = module(ignore_frag_spirv, IGNORE_FRAG_SPIRV_BYTES);
+    pass_frags_[PF_MULFB] = module(mulfb_frag_spirv, MULFB_FRAG_SPIRV_BYTES);
+    pass_frags_[PF_KITCHEN] = module(kitchen_frag_spirv, KITCHEN_FRAG_SPIRV_BYTES);
+    pass_frags_[PF_TMP] = module(tmp_frag_spirv, TMP_FRAG_SPIRV_BYTES);
     mask_frag_ = module(mask_frag_spirv, MASK_FRAG_SPIRV_BYTES);
     vert_ = vert;
     memset(pipes_, 0, sizeof(pipes_));
@@ -1345,6 +1357,11 @@ VkPipeline Renderer::make_pipeline(VkShaderModule frag, VkPipelineLayout layout,
         ba.srcColorBlendFactor = ONE; ba.dstColorBlendFactor = ONE; ba.colorBlendOp = VK_BLEND_OP_REVERSE_SUBTRACT;
         ba.srcAlphaBlendFactor = ZERO; ba.dstAlphaBlendFactor = ONE;
         break;
+    // Unity's Blend Zero SrcColor (the target times the colour, alpha times alpha); Blend One OneMinusSrcColor
+    // (screen: the colour plus the target times one less it), with the target's alpha kept (ColorMask RGB).
+    case BLEND_MULTIPLY: ba.srcColorBlendFactor = ba.srcAlphaBlendFactor = ZERO; ba.dstColorBlendFactor = VK_BLEND_FACTOR_SRC_COLOR; ba.dstAlphaBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA; break;
+    case BLEND_SCREEN: ba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR; break;
+    case BLEND_SCREEN_RGB: ba.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR; ba.srcAlphaBlendFactor = ZERO; ba.dstAlphaBlendFactor = ONE; break;
     default: break;
     }
     VkPipelineColorBlendStateCreateInfo cb;
@@ -2769,7 +2786,7 @@ void Renderer::frame(const ch360_frame* f) {
                 if (ax1 > ax0 && ay1 > ay0) fill[view.target ? 1 : 0] += (double)(ax1 - ax0) * (ay1 - ay0);
             }
             load_for(it.texture);
-            if (it.mode == 6 || it.mode == 17)   // the light ray's two more textures, the film grain's overlay
+            if (it.mode == 6 || it.mode == 17 || it.mode == 43)   // the light ray's two more textures, the film grain's overlay, the Kitchen's mask
                 for (int k = 0; k < 2; ++k) load_for(it.textures[k]);
         }
     }
@@ -3015,17 +3032,22 @@ void Renderer::frame(const ch360_frame* f) {
                 continue;
             }
             unsigned mode = it.mode;
-            if (mode >= 20 && mode <= 38) {
+            if (mode >= FIRST_PASS_MODE && mode <= LAST_PASS_MODE) {
                 // The game's blend and mask shaders: the item drawn once per pass, each with its state.
-                const FxPasses& ps = PASSES[mode - 20];
+                const FxPasses& ps = PASSES[mode - FIRST_PASS_MODE];
                 if (ps.n == 0) continue;
                 if (used + it.count > cap) break;
                 flush();
                 Tex* g = it.textures[0] >= 0 ? sampled(it.textures[0]) : NULL;   // a grab, the grab shaders'
                 VkDescriptorSet sets[2] = { t->set, g && g->image ? g->set : white_.set };
                 g_memcpy(&ring[used], &f->vertices[it.first], it.count * sizeof(ch360_vertex));
+                // A pass with no stencil of its own takes the item's sprite mask interaction, as Unity draws
+                // every shader of a masked sprite (UGUI masks are clipped before this, ch360_imports.c).
+                int own = it.stencil == 3 ? STENCIL_INSIDE : it.stencil == 4 ? STENCIL_OUTSIDE : STENCIL_NONE;
                 for (int k = 0; k < ps.n; ++k) {
-                    VkPipeline pp = pass_pipeline(ps.p[k]);
+                    FxPass q = ps.p[k];
+                    if (q.stencil == STENCIL_NONE && own != STENCIL_NONE) { q.stencil = (signed char)own; q.ref = 1; }
+                    VkPipeline pp = pass_pipeline(q);
                     if (!pp) continue;
                     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pp);
                     if (k == 0) {

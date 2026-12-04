@@ -76,6 +76,39 @@ namespace Cuphead360.Engine
         /// </summary>
         public const int Honey = 36, IceCubes = 37, BlendModeOverlay = 38;
         public static bool NeedsGrab(int mode) => mode >= Honey && mode <= BlendModeOverlay;
+        /// <summary>
+        /// Cuphead/SpriteBlendDynamic/ScreenIgnoreColor (the cowboy's cactus flash): texels whose hue, saturation and
+        /// value point within a threshold of one of three reference colours' (or, with _IncludeBlacks, darker than
+        /// _BlackThreshold in all three channels) are left as they are, the rest screened with the colour by
+        /// _Amount. P0-1 the references' unit HSV x and y (z = the rest of 1), P6-8 the thresholds (above 1: never),
+        /// P9 the black threshold (negative: off), P10 _Amount.
+        /// </summary>
+        public const int ScreenIgnoreColor = 39;
+        /// <summary>
+        /// Cuphead/Sprites/MultiplyBlend and ScreenBlend, Particles/Additive (Soft): the sprite's colour multiplies
+        /// what is drawn (Blend Zero SrcColor, the colour faded to white by its alpha) or screens onto it (Blend One
+        /// OneMinusSrcColor, premultiplied; the soft additive leaves the target's alpha).
+        /// </summary>
+        public const int MultiplyFramebuffer = 40, ScreenFramebuffer = 41, AdditiveSoft = 42;
+        /// <summary>
+        /// Sprites/KitchenBasementPlayer (the player in the Kitchen's basement): the premultiplied texel times _ColorA
+        /// by _AmountA, or times _ColorB by _AmountB, mixed by _MaskTex (Tex2) at the world position; the renderer
+        /// and vertex colours unused. The vertex colours carry the mask's uv (RenderList.KitchenMaskUv), P0-3 _ColorA
+        /// and _AmountA, P4-7 _ColorB and _AmountB.
+        /// </summary>
+        public const int KitchenPlayer = 43;
+        /// <summary>
+        /// TextMesh Pro's distance-field text (TMPro/Distance Field, and its Mobile variant), from the game's own
+        /// programs: the face, the outline over it, softness, the dilate and bold weight, the underlay (shadow) under
+        /// both, the edge as wide as a pixel at the glyph's size. RenderList.TmpRuns splits a text's item where the
+        /// glyphs' size or boldness changes and gives each its values (TmpParams, in the item's P): P0 scale, bias,
+        /// outline width, softness; P1 the outline's rgb (24 bits), its alpha, the underlay's uv offset; P2 the
+        /// underlay's scale, bias, rgb (24 bits), alpha (0: none). _FaceColor's rgb is in the tint.
+        /// </summary>
+        public const int TmpSdf = 44;
+        /// <summary>The last of the pass modes (the hosts' pass tables).</summary>
+        public const int LastPassMode = TmpSdf;
+        public static bool IsPassMode(int mode) => mode >= AlphaMask && mode <= LastPassMode;
         public const int ParamCount = 12;
 
         static readonly Dictionary<string, int> passModes = new Dictionary<string, int>
@@ -94,6 +127,9 @@ namespace Cuphead360.Engine
             ["Cuphead/Sprites/MonochromeNoBlack"] = MonochromeNoBlack,
             ["Cuphead/Sprites/StencilMaskedMultiReversed"] = StencilMaskedMultiReversed,
             ["Cuphead/Sprites/Honey"] = Honey, ["Cuphead/Sprites/IceCubes"] = IceCubes, ["Sprites/Blend Modes/Overlay"] = BlendModeOverlay,
+            ["Cuphead/SpriteBlendDynamic/ScreenIgnoreColor"] = ScreenIgnoreColor,
+            ["Cuphead/Sprites/MultiplyBlend"] = MultiplyFramebuffer, ["Cuphead/Sprites/ScreenBlend"] = ScreenFramebuffer,
+            ["Particles/Additive (Soft)"] = AdditiveSoft, ["Sprites/KitchenBasementPlayer"] = KitchenPlayer,
         };
 
         // ------------------------------------------------------------ shaders
@@ -106,19 +142,32 @@ namespace Cuphead360.Engine
             if (sh == null) return Sprite;
             if (modes.TryGetValue(sh, out int mode)) return mode;
             string shader = Objects.Of(sh)?.Name ?? "";
-            if (shader.Contains("SpriteBlendDynamic/Screen") || shader.EndsWith("/ScreenBlend")) mode = ScreenBlend;
-            else if (shader.Contains("ScreenIgnoreColor")) mode = Sprite;
-            else if (shader.Contains("SpriteBlendDynamic/Multiply") || shader.EndsWith("/MultiplyBlend")) mode = Multiply;
-            else if (shader.Contains("SpriteBlendDynamic/Overlay") || shader.EndsWith("/OverlayBlend")) mode = OverlayBlend;
-            else if (shader.Contains("Distance Field")) mode = Sdf;
+            if (passModes.TryGetValue(shader, out int pm)) mode = pm;
+            else if (shader.StartsWith("Cuphead/SpriteBlendDynamic/Screen")) mode = ScreenBlend;
+            else if (shader.StartsWith("Cuphead/SpriteBlendDynamic/Multiply")) mode = Multiply;
+            else if (shader.StartsWith("Cuphead/SpriteBlendDynamic/Overlay")) mode = OverlayBlend;
+            else if (shader.Contains("Distance Field")) mode = TmpSdf;
             else if (shader.EndsWith("Sprites/LightRay")) mode = LightRay;
             else if (shader == "Sprites/KnightGlow") mode = KnightGlow;
             else if (shader == "Sprites/BishopDarkness") mode = Darkness;
             else if (shader == "Cuphead/Sprites/FastBlurSprites") mode = BlurSprite;
-            else if (passModes.TryGetValue(shader, out int pm)) mode = pm;
             if (shader.StartsWith("Cuphead/SpriteBlendDynamic/")) faded.Add(sh);
+            if (shader.StartsWith("TMPro/Mobile/")) mobileSdf.Add(sh);
+            // ScreenMaskable's pass tests the stencil itself (Ref 1 Comp Greater): seen only outside sprite masks.
+            if (shader == "Cuphead/SpriteBlendDynamic/ScreenMaskable") outsideMasks.Add(sh);
             modes[sh] = mode;
             return mode;
+        }
+
+        static readonly HashSet<Shader> outsideMasks = new HashSet<Shader>(ReferenceEqualityComparer.Instance as IEqualityComparer<Shader>);
+        static readonly HashSet<Shader> mobileSdf = new HashSet<Shader>(ReferenceEqualityComparer.Instance as IEqualityComparer<Shader>);
+
+        /// <summary>A shader whose own stencil test shows it only outside sprite masks (RenderList: MaskOutside when the renderer sets none).</summary>
+        public static bool OutsideMasks(Shader sh)
+        {
+            if (sh == null) return false;
+            if (!modes.ContainsKey(sh)) ModeOf(sh);
+            return outsideMasks.Contains(sh);
         }
 
         /// <summary>The Cuphead/SpriteBlendDynamic shaders: modes 1-3 faded by the material's _Amount.</summary>
@@ -161,15 +210,24 @@ namespace Cuphead360.Engine
             cutoffMinId = ShaderProps.Id("_CutoffMin"), cutoffGreenId = ShaderProps.Id("_CutoffGreen"), cutoffBlueId = ShaderProps.Id("_CutoffBlue"),
             blendValueId = ShaderProps.Id("_BlendValue"), parameterId = ShaderProps.Id("_Parameter"), redId = ShaderProps.Id("_Red"),
             greenId = ShaderProps.Id("_Green"), blueId = ShaderProps.Id("_Blue"), screenId = ShaderProps.Id("_Screen"), uvTransformId = ShaderProps.Id("_UV_Transform"),
-            overlayId = ShaderProps.Id("_Overlay");
+            overlayId = ShaderProps.Id("_Overlay"), thresholdId = ShaderProps.Id("_Threshold"), threshold2Id = ShaderProps.Id("_Threshold2"),
+            threshold3Id = ShaderProps.Id("_Threshold3"), includeBlacksId = ShaderProps.Id("_IncludeBlacks"), blackThresholdId = ShaderProps.Id("_BlackThreshold"),
+            colorAId = ShaderProps.Id("_ColorA"), colorBId = ShaderProps.Id("_ColorB"), amountAId = ShaderProps.Id("_AmountA"), amountBId = ShaderProps.Id("_AmountB");
+        static readonly int[] referenceIds = { ShaderProps.Id("_ReferenceColor1"), ShaderProps.Id("_ReferenceColor2"), ShaderProps.Id("_ReferenceColor3") };
+        public static readonly int MaskTexId = ShaderProps.Id("_MaskTex");
 
         static float F(MaterialState ms, int id, float def) => ms != null && ms.Floats.TryGetValue(id, out float v) ? v : def;
         static Vector4 V(MaterialState ms, int id, Vector4 def) => ms != null && ms.Vectors.TryGetValue(id, out var v) ? v : def;
 
-        /// <summary>A sprite effect's values (modes 8-10, 24-25) from the item's material, into p (ParamCount floats).</summary>
+        /// <summary>A sprite effect's values (modes 8-10, 24-25, 35-39, 43) from the item's material, into p (ParamCount floats).</summary>
         public static void Params(RenderList.Item it, int mode, float[] p)
         {
             Array.Clear(p, 0, p.Length);
+            if (mode == TmpSdf)
+            {
+                if (it.P != null) Array.Copy(it.P, p, ParamCount);   // RenderList.TmpRuns's, per run of glyphs
+                return;
+            }
             var ms = MaterialState.Of(it.Material);
             int w = Width(it.Texture), h = Height(it.Texture);
             p[8] = w > 0 ? 1f / w : 0f; p[9] = h > 0 ? 1f / h : 0f;
@@ -200,6 +258,104 @@ namespace Cuphead360.Engine
                 var b = V(ms, monoBaseId, Vector4.one);
                 p[0] = b.x; p[1] = b.y; p[2] = b.z; p[3] = b.w; p[4] = F(ms, factorId, 0f);
             }
+            else if (mode == ScreenIgnoreColor)
+            {
+                for (int k = 0; k < 3; k++)
+                {
+                    var n = UnitHsv(V(ms, referenceIds[k], Vector4.one), out bool valid);
+                    p[2 * k] = n.x; p[2 * k + 1] = n.y;
+                    // a grey or black reference's hue is 0/0 in the game's program: its test never passes
+                    p[6 + k] = valid ? F(ms, k == 0 ? thresholdId : k == 1 ? threshold2Id : threshold3Id, 0.97f) : 2f;
+                }
+                p[9] = F(ms, includeBlacksId, 0f) != 0f ? F(ms, blackThresholdId, 0f) : -1f;
+                p[10] = F(ms, amountId, 1f); p[11] = 0f;
+            }
+            else if (mode == KitchenPlayer)
+            {
+                var a = V(ms, colorAId, Vector4.one); var b = V(ms, colorBId, Vector4.one);
+                p[0] = a.x; p[1] = a.y; p[2] = a.z; p[3] = F(ms, amountAId, 0f);
+                p[4] = b.x; p[5] = b.y; p[6] = b.z; p[7] = F(ms, amountBId, 0f);
+            }
+        }
+
+        static readonly int faceColorId = ShaderProps.Id("_FaceColor"), faceDilateId = ShaderProps.Id("_FaceDilate"),
+            outlineWidthId = ShaderProps.Id("_OutlineWidth"), outlineSoftnessId = ShaderProps.Id("_OutlineSoftness"),
+            tmpOutlineColorId = ShaderProps.Id("_OutlineColor"), weightNormalId = ShaderProps.Id("_WeightNormal"),
+            weightBoldId = ShaderProps.Id("_WeightBold"), scaleRatioAId = ShaderProps.Id("_ScaleRatioA"), scaleRatioCId = ShaderProps.Id("_ScaleRatioC"),
+            gradientScaleId = ShaderProps.Id("_GradientScale"), scaleXId = ShaderProps.Id("_ScaleX"), scaleYId = ShaderProps.Id("_ScaleY"),
+            textureWidthId = ShaderProps.Id("_TextureWidth"), textureHeightId = ShaderProps.Id("_TextureHeight"),
+            underlayColorId = ShaderProps.Id("_UnderlayColor"), underlayOffsetXId = ShaderProps.Id("_UnderlayOffsetX"),
+            underlayOffsetYId = ShaderProps.Id("_UnderlayOffsetY"), underlayDilateId = ShaderProps.Id("_UnderlayDilate"),
+            underlaySoftnessId = ShaderProps.Id("_UnderlaySoftness");
+
+        /// <summary>A distance-field text material's _FaceColor (its rgb goes into the item's tint).</summary>
+        public static Color TmpFaceColor(MaterialState ms)
+        {
+            var c = V(ms, faceColorId, Vector4.one);
+            return new Color(c.x, c.y, c.z, c.w);
+        }
+
+        /// <summary>
+        /// A run of TMP glyphs' values (TmpSdf), as the game's vertex program works them out. glyphScale is the
+        /// glyphs' second uv's y (the font scale, negative for bold); (ax, ay) the projection's 2x2 times the
+        /// target's size, |P (w, h)|, and clipW the position's clip w (1 under an orthographic camera).
+        /// </summary>
+        public static void TmpParams(MaterialState ms, float glyphScale, float ax, float ay, float clipW, float[] p)
+        {
+            Array.Clear(p, 0, p.Length);
+            float gs = F(ms, gradientScaleId, 5f), sra = F(ms, scaleRatioAId, 1f), src = F(ms, scaleRatioCId, 1f);
+            // pixelSize = w / (|P (w, h)| (_ScaleX, _ScaleY)); scale = 1 / |pixelSize| * |uv2.y| * _GradientScale * 1.5
+            // (a perspective camera's mix by the normal's angle to the view is 1 for text facing it)
+            float psx = clipW / Math.Max(ax * Math.Abs(F(ms, scaleXId, 1f)), 1e-6f), psy = clipW / Math.Max(ay * Math.Abs(F(ms, scaleYId, 1f)), 1e-6f);
+            float scale = 1f / Math.Max((float)Math.Sqrt(psx * psx + psy * psy), 1e-12f) * Math.Abs(glyphScale) * gs * 1.5f;
+            scale = Math.Max(scale, 1e-4f);
+            bool bold = glyphScale <= 0f;
+            float weight = (bold ? F(ms, weightBoldId, 0.5f) : F(ms, weightNormalId, 0f)) / gs + F(ms, faceDilateId, 0f) * sra * 0.5f;
+            bool mobile = ms?.Shader != null && mobileSdf.Contains(ms.Shader);
+            float outline = F(ms, outlineWidthId, 0f) * sra * scale, softness = F(ms, outlineSoftnessId, 0f) * sra * scale;
+            if (mobile)
+            {
+                // TMPro/Mobile: no outline (OUTLINE_ON is never set); the softness widens the edge (scale / (1 + softness)).
+                scale /= 1f + softness;
+                outline = softness = 0f;
+            }
+            p[0] = scale; p[1] = 0.5f / scale + 0.5f - weight; p[2] = outline; p[3] = softness;
+            var oc = V(ms, tmpOutlineColorId, new Vector4(0, 0, 0, 1));
+            p[4] = Rgb24(oc); p[5] = oc.w;
+            if (!mobile && ms != null && ms.Keywords.Contains("UNDERLAY_ON"))
+            {
+                p[6] = -F(ms, underlayOffsetXId, 0f) * src * gs / Math.Max(F(ms, textureWidthId, 512f), 1f);
+                p[7] = -F(ms, underlayOffsetYId, 0f) * src * gs / Math.Max(F(ms, textureHeightId, 512f), 1f);
+                float bScale = scale / (1f + F(ms, underlaySoftnessId, 0f) * src * scale);
+                p[8] = bScale;
+                p[9] = (0.5f - weight) * bScale - 0.5f - F(ms, underlayDilateId, 0f) * src * 0.5f * bScale;
+                var uc = V(ms, underlayColorId, new Vector4(0, 0, 0, 0.5f));
+                p[10] = Rgb24(uc); p[11] = uc.w;
+            }
+        }
+
+        /// <summary>A colour's 8-bit rgb as one float (r * 65536 + g * 256 + b, exact in 24 bits): the shaders take it apart.</summary>
+        static float Rgb24(Vector4 c)
+        {
+            int r = (int)Math.Round(Mathf.Clamp01(c.x) * 255f), g = (int)Math.Round(Mathf.Clamp01(c.y) * 255f), b = (int)Math.Round(Mathf.Clamp01(c.z) * 255f);
+            return r * 65536 + g * 256 + b;
+        }
+
+        /// <summary>
+        /// A colour's hue, saturation and value as ScreenIgnoreColor's program has them (Hocevar's rgb2hsv, no
+        /// epsilon), normalised; not valid when that is 0/0 (grey: no hue).
+        /// </summary>
+        static Vector3 UnitHsv(Vector4 c, out bool valid)
+        {
+            float px, py, pz, pw;
+            if (c.z <= c.y) { px = c.y; py = c.z; pz = 0f; pw = -1f / 3f; } else { px = c.z; py = c.y; pz = -1f; pw = 2f / 3f; }
+            float qx, qy, qz, qw;
+            if (px <= c.x) { qx = c.x; qy = py; qz = pz; qw = px; } else { qx = px; qy = py; qz = pw; qw = c.x; }
+            float d = qx - Math.Min(qw, qy);
+            valid = d > 0f;
+            if (!valid) return Vector3.zero;
+            var hsv = new Vector3(Math.Abs(qz + (qw - qy) / (6f * d)), d / qx, qx);
+            return hsv / hsv.magnitude;
         }
 
         static readonly HashSet<string> warnedBlits = new HashSet<string>();

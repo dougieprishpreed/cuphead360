@@ -428,6 +428,8 @@ vec4 blur7s(vec2 d, vec4 c, float t) {
   return vec4(b.rgb * a, a);
 }
 vec3 powc(vec3 x, float g) { return exp2(log2(max(x, vec3(1e-6))) * g); }
+vec3 unitRef(vec2 xy) { return vec3(xy, sqrt(max(0.0, 1.0 - dot(xy, xy)))); }
+vec3 rgb24(float v) { float r = floor(v / 65536.0); float g = floor((v - r * 65536.0) / 256.0); return vec3(r, g, v - r * 65536.0 - g * 256.0) / 255.0; }
 void main() {
   vec4 t = texture2D(uTex, vUv);
   vec4 c = vCol * uTint;
@@ -500,6 +502,39 @@ void main() {
         }
       }
     }
+  else if (uMode == 57) {
+    // ScreenIgnoreColor (console/xsdk/shaders/ignore.frag): texels near a reference colour's hue kept, the rest screened.
+    vec4 p = mix(vec4(t.b, t.g, -1.0, 2.0 / 3.0), vec4(t.g, t.b, 0.0, -1.0 / 3.0), step(t.b, t.g));
+    vec4 q = mix(vec4(p.x, p.y, p.w, t.r), vec4(t.r, p.y, p.z, p.x), step(p.x, t.r));
+    float d = q.x - min(q.w, q.y);
+    vec3 h = vec3(abs(q.z + (q.w - q.y) / (6.0 * max(d, 1e-6))), d / max(q.x, 1e-6), q.x);
+    vec3 n = h * inversesqrt(max(dot(h, h), 1e-12));
+    float hue = max(max(1.0 - step(dot(n, unitRef(uP0.xy)), uP1.z), 1.0 - step(dot(n, unitRef(uP0.zw)), uP1.w)), 1.0 - step(dot(n, unitRef(uP1.xy)), uP2.x));
+    float keep = max(hue * step(1e-6, d), 1.0 - step(uP2.y, max(max(t.r, t.g), t.b)));
+    float a = t.a * c.a;
+    vec4 scr = vec4(mix(t.rgb, 1.0 - (1.0 - c.rgb) * (1.0 - t.rgb), uP2.z) * a, a);
+    gl_FragColor = mix(scr, vec4(t.rgb * t.a, t.a), keep);
+  }
+  else if (uMode == 60) {
+    // TMP distance-field text (console/xsdk/shaders/tmp.frag): face, outline, softness, underlay.
+    float outline = uP0.z, soft = uP0.w;
+    float d = (uP0.y - t.a) * uP0.x;
+    float ola = uP1.y * c.a;
+    vec4 col = mix(vec4(c.rgb * c.a, c.a), vec4(rgb24(uP1.x) * ola, ola), clamp(d + outline * 0.5, 0.0, 1.0) * sqrt(min(outline, 1.0)));
+    col *= 1.0 - clamp((d - outline * 0.5 + soft * 0.5) / (1.0 + soft), 0.0, 1.0);
+    float ua = uP2.w * c.a;
+    float u = clamp(texture2D(uTex, vUv + uP1.zw).a * uP2.x - uP2.y, 0.0, 1.0) * clamp(d - outline * 0.5, 0.0, 1.0);
+    gl_FragColor = col + vec4(rgb24(uP2.z) * ua, ua) * (u * (1.0 - col.a));
+  }
+  else if (uMode == 58) { vec4 tc = t * c; gl_FragColor = vec4(1.0 + tc.a * (tc.rgb - 1.0), tc.a); }   // Sprites/MultiplyBlend (mulfb.frag)
+  else if (uMode == 59) {
+    // KitchenBasementPlayer (kitchen.frag): the mask's uv in the vertex colour, 16 bits each.
+    vec2 mu = vec2(vCol.r * 65280.0 + vCol.g * 255.0, vCol.b * 65280.0 + vCol.a * 255.0) * (2.0 / 65535.0) - 0.5;
+    float k = texture2D(uTex2, mu).r;
+    vec3 pm = t.rgb * t.a;
+    vec3 ka = pm + uP0.w * (pm * uP0.rgb - pm), kb = pm + uP1.w * (pm * uP1.rgb - pm);
+    gl_FragColor = vec4(ka + k * (kb - ka), t.a);
+  }
   else if (uMode >= 40 && uMode <= 51) {
     // The passes of the game's blend and mask shaders (console/xsdk/shaders/am_*, stencilmask, blend*).
     vec4 tc = t * c; float a = t.a * c.a; float hi = step(0.5, t.r);
@@ -794,7 +829,7 @@ void main() {
         /// <summary>The table with each pass's band or cap (p2.xy), as console/xsdk/main.cpp's PASSES.</summary>
         static (int, uint, uint, uint, uint, bool, bool, int, int, float, float)[][] Bands((int prog, uint sf, uint df, uint sfa, uint dfa, bool revRgb, bool noColor, int stencil, int sref)[][] t)
         {
-            var r = new (int, uint, uint, uint, uint, bool, bool, int, int, float, float)[t.Length + 3][];
+            var r = new (int, uint, uint, uint, uint, bool, bool, int, int, float, float)[t.Length + 9][];
             for (int i = 0; i < t.Length; i++) r[i] = Array.ConvertAll(t[i], x => (x.prog, x.sf, x.df, x.sfa, x.dfa, x.revRgb, x.noColor, x.stencil, x.sref, 0f, 0f));
             // 30 StencilMaskMulti: 9-14 by the mask's alpha band; 31 the reversed masked sprite: whole under 9, capped in each band; 32 the clearer.
             var multi = new (int, uint, uint, uint, uint, bool, bool, int, int, float, float)[6];
@@ -808,6 +843,12 @@ void main() {
             r[t.Length] = new[] { (54, 1u, 0u, 1u, 0u, false, false, -1, 0, 0f, 0f) };              // 36 Honey (replace)
             r[t.Length + 1] = new[] { (55, 1u, 0x0303u, 1u, 0x0303u, false, false, 0, 0, 0f, 0f) };  // 37 IceCubes
             r[t.Length + 2] = new[] { (56, 1u, 0x0303u, 1u, 0x0303u, false, false, 0, 0, 0f, 0f) };  // 38 Overlay
+            r[t.Length + 3] = new[] { (57, 1u, 0x0303u, 1u, 0x0303u, false, false, 0, 0, 0f, 0f) };  // 39 ScreenIgnoreColor
+            r[t.Length + 4] = new[] { (58, 0u, 0x0300u, 0u, 0x0302u, false, false, 0, 0, 0f, 0f) };  // 40 MultiplyBlend: Zero SrcColor
+            r[t.Length + 5] = new[] { (50, 1u, 0x0301u, 1u, 0x0303u, false, false, 0, 0, 0f, 0f) };  // 41 ScreenBlend: One OneMinusSrcColor
+            r[t.Length + 6] = new[] { (50, 1u, 0x0301u, 0u, 1u, false, false, 0, 0, 0f, 0f) };       // 42 Additive (Soft), alpha kept
+            r[t.Length + 7] = new[] { (59, 1u, 0x0303u, 1u, 0x0303u, false, false, 0, 0, 0f, 0f) };  // 43 KitchenBasementPlayer
+            r[t.Length + 8] = new[] { (60, 1u, 0x0303u, 1u, 0x0303u, false, false, 0, 0, 0f, 0f) };  // 44 TMP distance-field text
             return r;
         }
 
@@ -854,6 +895,8 @@ void main() {
                     if (ps.stencil < 0) glDisable(GL_BLEND); else glEnable(GL_BLEND);
                     glBlendFuncSeparate(ps.sf, ps.df, ps.sfa, ps.dfa);
                     glBlendEquationSeparate(ps.revRgb ? 0x800Bu /* FUNC_REVERSE_SUBTRACT */ : 0x8006u /* FUNC_ADD */, 0x8006u);
+                    // A pass with no stencil of its own takes the item's (a masked sprite's, a UGUI mask's).
+                    bool own = ps.stencil <= 0 && ItemStencil(it);
                     if (ps.noColor) glColorMask(false, false, false, false);
                     if (ps.stencil > 0)
                     {
@@ -865,6 +908,7 @@ void main() {
                     glDrawArrays(GL_TRIANGLES, 0, n);
                     if (ps.noColor) glColorMask(true, true, true, true);
                     if (ps.stencil > 0) { glDisable(GL_STENCIL_TEST); glStencilMask(0xFF); }
+                    if (own) EndItemStencil();
                 }
             }
             glEnable(GL_BLEND);
@@ -889,7 +933,7 @@ void main() {
                 col[i * 4] = c.r; col[i * 4 + 1] = c.g; col[i * 4 + 2] = c.b; col[i * 4 + 3] = c.a;
             }
             int mode = Effects.ModeOf(it);
-            if (mode >= 20 && mode <= 38) { DrawPasses(it, mode, n, tex); return; }
+            if (Effects.IsPassMode(mode)) { DrawPasses(it, mode, n, tex); return; }
             if (mode == Effects.Sprite || mode == Effects.LightRay) mode = texMode;   // (the light ray drawn as a sprite here)
             if (it.Texture == null && mode < Effects.KnightGlow) mode = 6;
             if (mode >= Effects.KnightGlow)
@@ -911,6 +955,26 @@ void main() {
             glUniform4f(uTint, tint.r, tint.g, tint.b, tint.a);
             glUniform1i(uMode, mode);
             glBindTexture(GL_TEXTURE_2D, tex);
+            bool stenciled = ItemStencil(it);
+            fixed (float* pp = pos) fixed (float* up = uv) fixed (byte* cp = col)
+            {
+                glVertexAttribPointer(0, 2, GL_FLOAT, false, 0, pp);
+                glVertexAttribPointer(1, 2, GL_FLOAT, false, 0, up);
+                glVertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, true, 0, cp);
+                glDrawArrays(GL_TRIANGLES, 0, n);
+            }
+            if (stenciled) EndItemStencil();
+            if (mode >= Effects.KnightGlow)
+            {
+                glEnable(GL_BLEND);
+                glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+            }
+        }
+
+        /// <summary>The item's own stencil test, if it has one: a sprite mask's (add, take away, inside, outside) or
+        /// a UGUI mask's from its material. False when it has none.</summary>
+        static bool ItemStencil(RenderList.Item it)
+        {
             var st = it.Stencil;
             int ss = it.SpriteStencil;
             if (ss != 0)
@@ -941,19 +1005,9 @@ void main() {
                 glStencilMask((uint)st[4]);
                 glColorMask((st[5] & 8) != 0, (st[5] & 4) != 0, (st[5] & 2) != 0, (st[5] & 1) != 0);
             }
-            fixed (float* pp = pos) fixed (float* up = uv) fixed (byte* cp = col)
-            {
-                glVertexAttribPointer(0, 2, GL_FLOAT, false, 0, pp);
-                glVertexAttribPointer(1, 2, GL_FLOAT, false, 0, up);
-                glVertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, true, 0, cp);
-                glDrawArrays(GL_TRIANGLES, 0, n);
-            }
-            if (st != null || ss != 0) { glDisable(GL_STENCIL_TEST); glColorMask(true, true, true, true); glStencilMask(0xFF); }
-            if (mode >= Effects.KnightGlow)
-            {
-                glEnable(GL_BLEND);
-                glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-            }
+            return st != null || ss != 0;
         }
+
+        static void EndItemStencil() { glDisable(GL_STENCIL_TEST); glColorMask(true, true, true, true); glStencilMask(0xFF); }
     }
 }

@@ -293,6 +293,25 @@ namespace Cuphead360.Player
                             Next("SYNTHETIC: " + s[1] + " = " + s[2]);
                             continue;
                         }
+                    case "beat":   // beat MODE LEVEL...: the save's record of those levels as beaten at MODE (synthetic: the Kitchen's trap door opens after the DLC bosses)
+                        {
+                            var pd = GameType("PlayerData");
+                            var data = pd?.GetProperty("Data", BindingFlags.Public | BindingFlags.Static)?.GetValue(null);
+                            var get = pd?.GetMethod("GetLevelData", BindingFlags.Public | BindingFlags.Instance);
+                            var levelsT = GameType("Levels"); var modeT = GameType("Level")?.GetNestedType("Mode");
+                            if (data == null || get == null || levelsT == null || modeT == null || s.Length < 3) { Next("beat needs MODE LEVEL... and the save"); continue; }
+                            var mode = Enum.Parse(modeT, s[1]);
+                            for (int k = 2; k < s.Length; k++)
+                            {
+                                var o = get.Invoke(data, new[] { Enum.Parse(levelsT, s[k]) });
+                                var ot = o.GetType();
+                                ot.GetField("completed")?.SetValue(o, true);
+                                ot.GetField("played")?.SetValue(o, true);
+                                ot.GetField("difficultyBeaten")?.SetValue(o, mode);
+                            }
+                            Next("SYNTHETIC: beat " + string.Join(" ", s, 1, s.Length - 1));
+                            continue;
+                        }
                     case "show":   // show TYPE.MEMBER[.MEMBER...] ...: game state in the log (a static, then what it holds), for checks
                         {
                             var shown = new List<string>();

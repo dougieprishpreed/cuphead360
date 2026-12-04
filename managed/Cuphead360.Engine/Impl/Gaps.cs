@@ -29,7 +29,7 @@ namespace Cuphead360.Engine
         static readonly HashSet<string> plainOk = new HashSet<string>
         {
             "Sprites/Default", "UI/Default", "UI/Default Font", "Unlit/Transparent", "Unlit/Texture", "Unlit/Transparent Cutout",
-            "Cuphead/Sprites/ChaliceRecolor", "Cuphead/SpriteBlendDynamic/ScreenIgnoreColor", "GUI/Text Shader", "Sprites/Mask",
+            "Cuphead/Sprites/ChaliceRecolor", "GUI/Text Shader", "Sprites/Mask",
         };
 
         static void Report(string what, string where)
