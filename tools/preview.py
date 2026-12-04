@@ -22,7 +22,15 @@ with UnityPy (BC7 etc. through texture2ddecoder), caches them as PNG under
                it read that canvas
   effects      the Knight's glow, the Bishop's darkness, the blur sprite and
                the blits (copy, FastBlur, BlurGamma, the film grain and colour
-               fringes) as the console's shaders compute them
+               fringes) as the console's shaders compute them; the game's
+               blend, mask and grab shaders (modes 20-45) pass by pass; the
+               PostProcessing bloom and depth of field blits (46-56, the
+               results' and title cards' glow) in float canvases
+  kept views   a camera that doesn't clear keeps its target's pixels (keep);
+               GL.Clear's views (cleared) fill it
+
+Approximations: the Kitchen's shadow mask is read once per triangle, and TMP
+underlays are drawn without their offset.
 
 Not drawn: particles. It is a preview of engine state, close to the console
 renderer but not it.
@@ -31,6 +39,7 @@ Reads the game folder only. Output frames: <out>/frame_NNNNN.png.
 """
 import argparse
 import json
+import math
 import os
 import sys
 
@@ -168,10 +177,119 @@ def _blend(shader, tex, col):
     return t * c
 
 
-def frag_out(name, t, c, p):
-    """A pass program of the game's blend and mask shaders (console/xsdk/shaders), per pixel RGBA."""
+def _step(edge, x):
+    """GLSL step(edge, x): 1 where x >= edge."""
+    return (np.asarray(x) >= edge).astype(np.float32)
+
+
+def _hsv_unit(t):
+    """Hocevar's rgb2hsv of the texels (ignore.frag, chalice.frag), normalised: (hsv unit, chroma, value)."""
+    r, g, b = t[..., 0:1], t[..., 1:2], t[..., 2:3]
+    k = _step(b, g)
+    px, py = b + (g - b) * k, g + (b - g) * k
+    pz, pw = -1.0 + k, 2.0 / 3.0 - k
+    k2 = _step(px, r)
+    qx, qy, qz, qw = px + (r - px) * k2, py, pw + (pz - pw) * k2, r + (px - r) * k2
+    d = qx - np.minimum(qw, qy)
+    h = np.concatenate([np.abs(qz + (qw - qy) / (6.0 * np.maximum(d, 1e-6))), d / np.maximum(qx, 1e-6), qx], axis=-1)
+    return h / np.sqrt(np.maximum((h * h).sum(-1, keepdims=True), 1e-12)), d, qx
+
+
+def _unit_ref(x, y):
+    return np.array([x, y, np.sqrt(max(0.0, 1.0 - x * x - y * y))], np.float32)
+
+
+def _rgb24(v):
+    r = np.floor(v / 65536.0)
+    g = np.floor((v - r * 65536.0) / 256.0)
+    return np.array([r, g, v - r * 65536.0 - g * 256.0], np.float32) / 255.0
+
+
+def _grab_blur(ctx, t, p):
+    """honey.frag and ice.frag: the grab behind the texel, blurred up and down by p0.x times its alpha."""
+    grab, (u, v) = ctx["grab"], ctx["uv"]
+    if grab is None:
+        return np.zeros_like(t[..., :3])
+    d = p[0] * t[..., 3]
+    b = sample(grab, u, v)[..., :3] * 0.324
+    for i, wgt in W7[1:]:
+        b = b + (sample(grab, u, v - i * d)[..., :3] + sample(grab, u, v + i * d)[..., :3]) * wgt
+    return b
+
+
+def frag_out(name, t, c, p, ctx=None):
+    """A pass program of the game's blend and mask shaders (console/xsdk/shaders), per pixel RGBA.
+    ctx: the grab of the target (honey, ice, grabovl) and the pixels' uv in it, the item's mask (kitchen)."""
     tc = t * c
     a = t[..., 3:4] * c[3]
+    if name in ("honey", "ice"):
+        b = _grab_blur(ctx, t, p)
+        lit = np.clip(2 * t[..., :3], 0, 1)
+        l_ = np.clip(2 * t[..., :3] - 1, 0, 1) * (1 - b * lit) + b * lit
+        ta = t[..., 3:4]
+        if name == "honey":
+            return np.concatenate([b + (l_ - b) * ta, ta], axis=-1)
+        keep = np.maximum((ta > p[1]).astype(np.float32),
+                          (t[..., 1:2] < p[3]) * (t[..., 2:3] < p[4]) * (ta > 0).astype(np.float32))
+        none = (1 - keep) * (ta < p[2])
+        o = np.concatenate([l_ + (t[..., :3] - l_) * p[5], np.ones_like(ta)], axis=-1)
+        o = o * (1 - none)
+        return o + (t - o) * keep
+    if name == "grabovl":
+        grab, (u, v) = ctx["grab"], ctx["uv"]
+        g = sample(grab, u, v)[..., :3] if grab is not None else np.zeros_like(t[..., :3])
+        s3 = t[..., :3]
+        mul = 2 * g * s3
+        scr = 1 - 2 * (1 - g) * (1 - s3)
+        o = (scr + (mul - scr) * _step(0.5, g[..., 0:1])) * np.array(c[:3], np.float32)
+        return np.concatenate([o * a, a], axis=-1)
+    if name in ("ignore", "chalice"):
+        n, d, qx = _hsv_unit(t)
+        if name == "ignore":
+            hue = np.maximum.reduce([(n @ _unit_ref(p[0], p[1]))[..., None] > p[6], (n @ _unit_ref(p[2], p[3]))[..., None] > p[7],
+                                     (n @ _unit_ref(p[4], p[5]))[..., None] > p[8]]).astype(np.float32)
+            keep = np.maximum(hue * _step(1e-6, d), (t[..., :3].max(-1, keepdims=True) < p[9]).astype(np.float32))
+            scr = 1 - (1 - np.array(c[:3], np.float32)) * (1 - t[..., :3])
+            screened = np.concatenate([(t[..., :3] + (scr - t[..., :3]) * p[10]) * a, a], axis=-1)
+            plain = np.concatenate([t[..., :3] * t[..., 3:4], t[..., 3:4]], axis=-1)
+            return screened + (plain - screened) * keep
+        un = t[..., :3] / np.sqrt(np.maximum((t[..., :3] ** 2).sum(-1, keepdims=True), 1e-12))
+        ha = (n @ np.array([0.136547, 0.343266, 0.929259], np.float32))[..., None]
+        hb = (n @ np.array([0.496589, 0.321275, 0.806338], np.float32))[..., None]
+        hue = _step(1e-6, d)
+        ka = hue * (ha > p[0]) * ((un @ np.array([0.657745, 0.615761, 0.433832], np.float32))[..., None] > p[0])
+        kb = hue * (hb > p[1]) * ((un @ np.array([0.434995, 0.571293, 0.695991], np.float32))[..., None] > p[1])
+        grey = qx + np.where(ha >= hb, 0.011765, 0.031373)
+        gold = (qx + 0.011765) * np.array([1.0, 0.823045, 0.164609], np.float32)
+        rc = t[..., :3] + (grey - t[..., :3]) * ka
+        rc = rc + (gold - rc) * kb
+        o = np.concatenate([t[..., :3] + (rc - t[..., :3]) * p[2], t[..., 3:4]], axis=-1) * np.array(c, np.float32)
+        return np.concatenate([o[..., :3] * o[..., 3:4], o[..., 3:4]], axis=-1)
+    if name == "mulfb":
+        return np.concatenate([1 + tc[..., 3:4] * (tc[..., :3] - 1), tc[..., 3:4]], axis=-1)
+    if name == "kitchen":
+        mask = ctx.get("mask") if ctx else None
+        k = 0.0
+        if mask is not None:
+            mu = (c[0] * 65280 + c[1] * 255) * (2 / 65535) - 0.5
+            mv = (c[2] * 65280 + c[3] * 255) * (2 / 65535) - 0.5
+            k = float(sample(mask, np.array([[mu]], np.float32), np.array([[mv]], np.float32))[0, 0, 0])
+        pm = t[..., :3] * t[..., 3:4]
+        a_ = pm + p[3] * (pm * np.array(p[0:3], np.float32) - pm)
+        b_ = pm + p[7] * (pm * np.array(p[4:7], np.float32) - pm)
+        return np.concatenate([a_ + k * (b_ - a_), t[..., 3:4]], axis=-1)
+    if name == "tmp":
+        outline, soft = p[2], p[3]
+        d = (p[1] - t[..., 3:4]) * p[0]
+        ola = p[5] * c[3]
+        face = np.concatenate([np.array(c[:3], np.float32) * c[3], [c[3]]]).astype(np.float32)
+        line = np.concatenate([_rgb24(p[4]) * ola, [ola]]).astype(np.float32)
+        k = np.clip(d + outline * 0.5, 0, 1) * np.sqrt(min(outline, 1.0)) if outline > 0 else np.zeros_like(d)
+        col_ = face + (line - face) * k
+        col_ = col_ * (1 - np.clip((d - outline * 0.5 + soft * 0.5) / (1 + soft), 0, 1))
+        ua = p[11] * c[3]
+        under = np.clip(t[..., 3:4] * p[8] - p[9], 0, 1) * np.clip(d - outline * 0.5, 0, 1)   # (its offset left out)
+        return col_ + np.concatenate([_rgb24(p[10]) * ua, [ua]]).astype(np.float32) * (under * (1 - col_[..., 3:4]))
     if name == "inv":
         return np.concatenate([tc[..., :3], 1 - tc[..., 3:4]], axis=-1)
     if name == "straight":
@@ -219,8 +337,10 @@ BLENDS = {
     "rev_ida": ("ida", "one", "rev", "zero", "one", "add"), "add_ida": ("ida", "one", "add", "zero", "one", "add"),
     "mul": ("zero", "sc", "add", "zero", "one", "add"), "add_lit": ("one", "one", "add", "sa", "isa", "add"),
     "rev_sub": ("one", "one", "rev", "zero", "one", "add"), "no_color": None,
+    "replace": ("one", "zero", "add", "one", "zero", "add"), "multiply": ("zero", "sc", "add", "zero", "sa", "add"),
+    "screen": ("one", "isc", "add", "one", "isa", "add"), "screen_rgb": ("one", "isc", "add", "zero", "one", "add"),
 }
-# Items' modes 20-34 (Effects.cs): their passes (program, blend), as the console draws them.
+# Items' modes 20-45 (Effects.cs): their passes (program, blend), as the console draws them.
 PASSES = {
     20: [("inv", "mask_write")], 21: [("inv", "masked0"), ("straight", "masked1")],
     22: [("sq", "rev_ida"), ("sprite", "add_ida")], 23: [("sq", "rev_da"), ("sprite", "add_da")],
@@ -228,13 +348,15 @@ PASSES = {
     26: [("a", "rev_da"), ("sprite", "add_da")], 27: [("clear", "mask_write")],
     30: [], 32: [], 33: [("blendk", "mul"), ("blendm", "add_lit")],
     34: [("blendk", "mul"), ("blendm", "add_lit"), ("blendn", "rev_sub")],
-    35: [("mono", "premul")],
+    35: [("mono", "premul")], 36: [("honey", "replace")], 37: [("ice", "premul")], 38: [("grabovl", "premul")],
+    39: [("ignore", "premul")], 40: [("mulfb", "multiply")], 41: [("sprite", "screen")], 42: [("sprite", "screen_rgb")],
+    43: [("kitchen", "premul")], 44: [("tmp", "premul")], 45: [("chalice", "premul")],
 }
 
 
 def factor(f, src, dst):
     return {"zero": 0.0, "one": 1.0, "da": dst[..., 3:4], "ida": 1 - dst[..., 3:4], "sc": src[..., :3],
-            "sa": src[..., 3:4], "isa": 1 - src[..., 3:4]}[f]
+            "sa": src[..., 3:4], "isa": 1 - src[..., 3:4], "isc": 1 - src[..., :3]}[f]
 
 
 def blend_into(region, src, m, spec):
@@ -252,9 +374,10 @@ def blend_into(region, src, m, spec):
 
 
 def draw_group(canvas, tex_img, pts, uvs, tris, tint, colors, view, H, sdf=None, shader="", ui=False, premul=False,
-               passes=None, params=None):
+               passes=None, params=None, grab=None, mask=None):
     """premul: the texture is already the effect's output (premultiplied), drawn as it is; passes: the
-    item's passes (program, blend) of the game's blend and mask shaders."""
+    item's passes (program, blend) of the game's blend and mask shaders; grab: the canvas a grab shader
+    reads (the target as it was); mask: the Kitchen's shadow mask."""
     tw, th = tex_img.size if tex_img is not None else (1, 1)
     dpts = [(x, H - y) for x, y in pts]
     spts = [(u * tw, (1 - v) * th) for u, v in uvs] if uvs else [(0, 0)] * len(pts)
@@ -293,8 +416,12 @@ def draw_group(canvas, tex_img, pts, uvs, tris, tint, colors, view, H, sdf=None,
             col = col * vc
         if passes is not None:
             region = canvas[y0:y0 + h, x0:x0 + w]
+            ch, cw = canvas.shape[:2]
+            gu = (np.arange(x0, x0 + w, dtype=np.float32) + 0.5) / cw
+            gv = 1 - (np.arange(y0, y0 + h, dtype=np.float32) + 0.5) / ch
+            ctx = {"grab": grab, "mask": mask, "uv": (np.broadcast_to(gu[None, :], (h, w)), np.broadcast_to(gv[:, None], (h, w)))}
             for prog, bl in passes:
-                blend_into(region, frag_out(prog, warped, col, params), m, BLENDS[bl])
+                blend_into(region, frag_out(prog, warped, col, params, ctx), m, BLENDS[bl])
             continue
         if premul:
             layer = warped.copy()
@@ -374,13 +501,118 @@ def powc(x, g):
 
 NO_POST = False
 
+# PostProcessing v1's bokeh kernels (Hidden/Post FX/Depth Of Field passes 3-6: Small, Medium, Large, VeryLarge):
+# the centre, then ring k of per * k points at radius (k + 1 / per) / (rings + 1 / per), from angle 0 on (the
+# game's tables, to 1e-6).
+def _disk(rings, per):
+    pts = [(0.0, 0.0)]
+    for k in range(1, rings + 1):
+        r = (k + 1.0 / per) / (rings + 1.0 / per)
+        pts += [(r * math.cos(2 * math.pi * j / (per * k)), r * math.sin(2 * math.pi * j / (per * k))) for j in range(per * k)]
+    return pts
 
-def blit(mode, p, src, w, h, overlay):
+
+# By mode: the kernel and the foreground's share (pi over its points).
+BOKEH = {55: (_disk(2, 5), 0.196350), 51: (_disk(2, 7), 0.142800), 52: (_disk(3, 7), 0.073060), 56: (_disk(4, 7), 0.044248)}
+
+
+def _lin(c):
+    return c * (c * (c * 0.305306 + 0.682171) + 0.012523)
+
+
+def _tent(src, u, v, tx, ty, k):
+    dx, dy = tx * k, ty * k
+    s = (sample(src, u - dx, v - dy) + sample(src, u, v - dy) * 2 + sample(src, u + dx, v - dy)
+         + sample(src, u - dx, v) * 2 + sample(src, u, v) * 4 + sample(src, u + dx, v) * 2
+         + sample(src, u - dx, v + dy) + sample(src, u, v + dy) * 2 + sample(src, u + dx, v + dy))
+    return s[..., :3] * (1.0 / 16.0)
+
+
+def post_fx(mode, p, src, u, v, tex2, tex3):
+    """PostProcessing v1's blits (modes 46-56), as console/xsdk/shaders/bloom_pre.frag ... uber.frag compute them."""
+    h, w = u.shape
+    zero = np.zeros((h, w, 1), np.float32)
+    if mode == 46:   # bloom prefilter
+        uu, vv = u + p[0], v + p[1]
+        pre = lambda a, b: np.minimum(sample(src, a, b)[..., :3], 65504.0)
+        m = pre(uu, vv)
+        if p[3] > 0.5:
+            med = lambda a, b, c: a + b + c - np.minimum(np.minimum(a, b), c) - np.maximum(np.maximum(a, b), c)
+            m = med(med(m, pre(uu - p[8], vv), pre(uu + p[8], vv)), pre(uu, vv - p[9]), pre(uu, vv + p[9]))
+        m = _lin(m)
+        br = m.max(-1, keepdims=True)
+        rq = np.clip(br - p[4], 0, p[5])
+        rq = p[6] * rq * rq
+        return np.concatenate([m * (np.maximum(rq, br - p[2]) / np.maximum(br, 1e-5)), zero], axis=-1)
+    if mode == 47:   # bloom downsample (Karis's average with p0.z)
+        taps = [sample(src, u + sx * p[0], v + sy * p[1])[..., :3] for sx, sy in ((-1, -1), (1, -1), (-1, 1), (1, 1))]
+        if p[2] > 0.5:
+            ws = [1 / (t_.max(-1, keepdims=True) + 1) for t_ in taps]
+            o = sum(t_ * w_ for t_, w_ in zip(taps, ws)) / sum(ws)
+        else:
+            o = sum(taps) * 0.25
+        return np.concatenate([o, zero], axis=-1)
+    if mode == 48:   # bloom upsample over _BaseTex
+        base = sample(tex2, u, v)[..., :3] if tex2 is not None else 0
+        return np.concatenate([_tent(src, u, v, p[0], p[1], p[2]) + base, zero], axis=-1)
+    if mode == 49:   # depth of field CoC (one value)
+        return np.full((h, w, 4), p[0], np.float32)
+    if mode == 50:   # depth of field prefilter
+        tx, ty = p[0], p[1]
+        bu, bv = (np.floor(u / tx - 0.5) + 0.5) * tx, (np.floor(v / ty - 0.5) + 0.5) * ty
+        pts = [(bu, bv), (bu + tx, bv), (bu, bv + ty), (bu + tx, bv + ty)]
+        cs = [sample(src, a, b)[..., :3] for a, b in pts]
+        cocs = [(sample(tex2, a, b)[..., 0:1] if tex2 is not None else np.full((h, w, 1), 0.5, np.float32)) * 2 - 1 for a, b in pts]
+        ws = [np.abs(k) / (c_.max(-1, keepdims=True) + 1) for k, c_ in zip(cocs, cs)]
+        avg = sum(c_ * w_ for c_, w_ in zip(cs, ws)) / np.maximum(sum(ws), 1e-5)
+        lo, hi = np.minimum.reduce(cocs), np.maximum.reduce(cocs)
+        coc = np.where(hi < -lo, lo, hi) * p[2]
+        k = np.clip(np.abs(coc) / (ty + ty), 0, 1)
+        return np.concatenate([_lin(avg * (k * k * (3 - 2 * k))), coc], axis=-1)
+    if mode in BOKEH:   # depth of field bokeh
+        c0 = sample(src, u, v)
+        m = p[1] + p[1]
+        bg = np.zeros((h, w, 4), np.float32)
+        fg = np.zeros((h, w, 4), np.float32)
+        kernel, share = BOKEH[mode]
+        for kx, ky in kernel:
+            ox, oy = kx * p[2], ky * p[2]
+            d = np.sqrt(ox * ox + oy * oy)
+            s_ = sample(src, u + ox * p[3], v + oy)
+            sa = s_[..., 3:4]
+            one = np.concatenate([s_[..., :3], np.ones_like(sa)], axis=-1)
+            bg += one * np.clip((np.maximum(np.minimum(c0[..., 3:4], sa), 0) - d + m) / m, 0, 1)
+            fg += one * np.clip((-sa - d + m) / m, 0, 1) * (-sa >= p[1])
+        b = bg[..., :3] / (bg[..., 3:4] + (bg[..., 3:4] == 0))
+        f = fg[..., :3] / (fg[..., 3:4] + (fg[..., 3:4] == 0))
+        a = np.minimum(fg[..., 3:4] * share, 1)
+        return np.concatenate([b + (f - b) * a, a], axis=-1)
+    if mode == 53:   # depth of field postfilter
+        hx, hy = p[0] * 0.5, p[1] * 0.5
+        return (sample(src, u - hx, v - hy) + sample(src, u + hx, v - hy) + sample(src, u - hx, v + hy) + sample(src, u + hx, v + hy)) * 0.25
+    if mode == 54:   # the uber shader: depth of field, bloom, back to gamma
+        c = _lin(sample(src, u, v)[..., :3])
+        if p[2] > 0.5 and tex3 is not None:
+            d = sample(tex3, u, v)
+            coc = (p[6] - 0.5) * 2 * p[5]
+            k = min(max((coc - (p[0] + p[0])) / (p[0] + p[0]), 0.0), 1.0)
+            k = k * k * (3 - 2 * k)
+            c = c + (d[..., :3] - c) * (k + d[..., 3:4] - k * d[..., 3:4])
+        if p[1] > 0.5 and tex2 is not None:
+            c = c + _tent(tex2, u, v, p[8], p[9], p[4]) * (p[3] * 0.0625)
+        c = np.clip(c, 0, 1)
+        return np.concatenate([np.maximum(1.055 * np.power(c, 0.416667) - 0.055, 0), np.ones_like(zero)], axis=-1)
+    return sample(src, u, v)
+
+
+def blit(mode, p, src, w, h, overlay, tex2=None, tex3=None):
     """A blit's output (w x h RGBA), as the console's shaders (console/xsdk/shaders) compute it
-    (--no-post: every blit a copy, for quick sheets)."""
+    (--no-post: every blit a copy, for quick sheets). tex2/tex3: the PostProcessing blits' other canvases."""
     u, v = target_uv(w, h)
     if NO_POST:
         return sample(src, u, v)
+    if 46 <= mode <= 56:
+        return post_fx(mode, p, src, u, v, tex2, tex3)
     if mode == 11:
         return sample(src, u, v)
     if mode == 12:
@@ -486,9 +718,13 @@ def render(frame, textures):
         TW, TH = sizes[key]
         if key != current:
             # A render texture's pass starts cleared (transparent), but where it goes on after a grab's
-            # copy (resume); the screen keeps what it has.
-            if key is not None and not (v.get("resume") and key in canvases):
+            # copy (resume) or its camera doesn't clear (keep); GL.Clear's view (cleared) fills it with its
+            # colour. The screen keeps what it has.
+            if key is not None and not ((v.get("resume") or v.get("keep")) and key in canvases):
                 canvases[key] = np.zeros((TH, TW, 4), np.float32)
+            if key is not None and v.get("cleared"):
+                cl = v["cleared"] if isinstance(v["cleared"], list) else [0, 0, 0, 0]
+                canvases[key] = np.broadcast_to(np.array(cl, np.float32), (TH, TW, 4)).copy()
             current = key
         canvas = canvases[key]
         rect = v["rect"]
@@ -502,11 +738,17 @@ def render(frame, textures):
             mode = it.get("effect", -1)
             p = it.get("p", [0.0] * 12)
             if v.get("blit"):
-                src = canvases.get(tex.get("rt")) if tex and "rt" in tex else (as_array(textures.get(tex)) if tex and "file" in tex else None)
+                if tex is None:   # Graphics.Blit(null, ...): the hosts' white texture (the depth of field's CoC)
+                    src = np.ones((1, 1, 4), np.float32)
+                else:
+                    src = canvases.get(tex.get("rt")) if "rt" in tex else (as_array(textures.get(tex)) if "file" in tex else None)
                 if src is None:
                     continue
-                ov = textures.get(it["tex2"]) if it.get("tex2") else None
-                canvases[key] = canvas = blit(mode, p, src, TW, TH, as_array(ov) if ov is not None else None)
+                t2, t3 = it.get("tex2"), it.get("tex3")
+                ov = textures.get(t2) if t2 and "file" in t2 else None
+                c2 = canvases.get(t2["rt"]) if t2 and "rt" in t2 else None
+                c3 = canvases.get(t3["rt"]) if t3 and "rt" in t3 else None
+                canvases[key] = canvas = blit(mode, p, src, TW, TH, as_array(ov) if ov is not None else None, c2, c3)
                 continue
             img = None
             if tex and "rt" in tex:
@@ -561,7 +803,11 @@ def render(frame, textures):
             ss = it.get("spriteStencil", 0)
             args = (pts, uvs, it["tris"], it["tint"], colors, rect, TH, sdf, it.get("shader") or "", ui, premul)
             if mode in PASSES:
-                draw_group(canvas, img, *args, passes=PASSES[mode], params=p)
+                t2 = it.get("tex2")
+                grab = canvases.get(t2["rt"]) if t2 and "rt" in t2 else None
+                mk = textures.get(t2) if t2 and "file" in t2 else None
+                draw_group(canvas, img, *args, passes=PASSES[mode], params=p, grab=grab,
+                           mask=as_array(mk) if mk is not None else None)
                 continue
             if mode in (30, 31, 32):
                 # The Rum Runners' banded stencil masks: 9-14 by the mask's alpha band, 0 by the clearer; the

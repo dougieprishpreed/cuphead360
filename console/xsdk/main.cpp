@@ -254,6 +254,9 @@ void* (*volatile g_memcpy)(void*, const void*, size_t) = memcpy;
 
 const int W = 1280, H = 720, FRAMES = 2;
 const VkFormat TARGET_FORMAT = VK_FORMAT_B8G8R8A8_UNORM;
+// Half-float render textures (PostProcessing's bloom and depth-of-field buffers): Xenos's 16_16_16_16_FLOAT,
+// sampled without filtering and drawn without blending (vulkan4xenon's SUPPORT.md).
+const VkFormat HDR_FORMAT = VK_FORMAT_R16G16B16A16_SFLOAT;
 // Vertices a frame (two frames in flight): 174,000 at 24 bytes; frames draw up to
 // ~16,000 since hidden UI is skipped (8 MB a frame held 12 MB more than needed), but Hilda Berg's
 // night sky (Stars_Night: a mesh of ~14,000 triangles round each star layer's stars) drew ~150,000,
@@ -324,10 +327,13 @@ const size_t LOAD_ARENA = 12u << 20;
 
 enum { MODE_SPRITE, MODE_SCREEN, MODE_MULTIPLY, MODE_OVERLAY, MODE_SDF, MODE_COLOROVERLAY, MODE_LIGHTRAY,
        MODE_KNIGHT, MODE_DARK, MODE_BLURSPRITE, MODE_COPY, MODE_DOWN4, MODE_BLUR7, MODE_BLUR7G, MODE_TWOSTRIP, MODE_BW,
-       MODE_GRAIN, MODE_BLUR7A, MODES };
+       MODE_GRAIN, MODE_BLUR7A, MODE_BLOOM_PRE, MODE_BLOOM_DOWN, MODE_BLOOM_UP, MODE_DOF_COC, MODE_DOF_PRE,
+       MODE_BOKEH_M, MODE_BOKEH_L, MODE_DOF_POST, MODE_UBER, MODE_BOKEH_S, MODE_BOKEH_XL, MODES };
 // The effects (items' modes 8-17, Cuphead360.Engine's Effects): a second
 // texture and twelve floats; the blits (from MODE_COPY) replace their target.
 const int FIRST_FX = MODE_KNIGHT, FIRST_BLIT = MODE_COPY;
+// Items' modes 46-56 (Effects.cs: PostProcessing v1's bloom, depth of field and uber blits), from MODE_BLOOM_PRE on.
+const int FIRST_POSTFX_MODE = 46, LAST_POSTFX_MODE = 56;
 // An item's mode -> its pipeline's (7, the sprite masks, has pipelines of its own).
 const signed char PIPE_MODE[20] = { MODE_SPRITE, MODE_SCREEN, MODE_MULTIPLY, MODE_OVERLAY, MODE_SPRITE, MODE_SDF,
                                     MODE_LIGHTRAY, MODE_SPRITE, MODE_KNIGHT, MODE_DARK, MODE_BLURSPRITE, MODE_COPY,
@@ -344,7 +350,8 @@ enum { BLEND_PREMUL, BLEND_REPLACE, BLEND_MASK_WRITE, BLEND_MASKED0, BLEND_MASKE
        BLEND_SCREEN, BLEND_SCREEN_RGB };
 // Their passes' fragment programs.
 enum { PF_SPRITE, PF_INV, PF_STRAIGHT, PF_SQ, PF_A, PF_CLEAR, PF_SCREEN, PF_STENCIL, PF_BLENDK, PF_BLENDM, PF_BLENDN,
-       PF_MONO, PF_BAND, PF_CAPPED, PF_HONEY, PF_ICE, PF_GRABOVL, PF_IGNORE, PF_MULFB, PF_KITCHEN, PF_TMP, PASS_FRAGS };
+       PF_MONO, PF_BAND, PF_CAPPED, PF_HONEY, PF_ICE, PF_GRABOVL, PF_IGNORE, PF_MULFB, PF_KITCHEN, PF_TMP, PF_CHALICE,
+       PASS_FRAGS };
 struct FxPass {
     signed char frag, blend, stencil;
     unsigned char ref;
@@ -354,10 +361,10 @@ struct FxPasses {
     int n;
     FxPass p[6];
 };
-// Items' modes 20-44 (Effects.cs): each drawn in its passes, as Unity draws
+// Items' modes 20-45 (Effects.cs): each drawn in its passes, as Unity draws
 // every pass of a sprite's shader (StencilMaskedMultiReversed's last pass
 // draws nothing and is left out).
-const int FIRST_PASS_MODE = 20, LAST_PASS_MODE = 44;
+const int FIRST_PASS_MODE = 20, LAST_PASS_MODE = 45;
 const FxPasses PASSES[LAST_PASS_MODE - FIRST_PASS_MODE + 1] = {
     { 1, { { PF_INV, BLEND_MASK_WRITE, STENCIL_NONE, 0 } } },                                                  // 20 AlphaMask
     { 2, { { PF_INV, BLEND_MASKED0, STENCIL_NONE, 0 }, { PF_STRAIGHT, BLEND_MASKED1, STENCIL_NONE, 0 } } },    // 21 AlphaMasked
@@ -391,6 +398,7 @@ const FxPasses PASSES[LAST_PASS_MODE - FIRST_PASS_MODE + 1] = {
     { 1, { { PF_SPRITE, BLEND_SCREEN_RGB, STENCIL_NONE, 0 } } },                                               // 42 Particles/Additive (Soft)
     { 1, { { PF_KITCHEN, BLEND_PREMUL, STENCIL_NONE, 0 } } },                                                  // 43 KitchenBasementPlayer
     { 1, { { PF_TMP, BLEND_PREMUL, STENCIL_NONE, 0 } } },                                                      // 44 TMP distance-field text
+    { 1, { { PF_CHALICE, BLEND_PREMUL, STENCIL_NONE, 0 } } },                                                  // 45 ChaliceRecolor
 };
 const VkFormat DEPTH_FORMAT = VK_FORMAT_D24_UNORM_S8_UINT;
 
@@ -643,9 +651,10 @@ private:
     uint32_t memory_type(uint32_t bits, VkMemoryPropertyFlags want);
     bool make_buffer(VkBuffer* buf, VkDeviceMemory* mem, void** map, VkDeviceSize size, VkBufferUsageFlags usage);
     VkShaderModule module(const uint32_t* code, unsigned bytes);
-    VkPipeline make_pipeline(VkShaderModule frag, VkPipelineLayout layout, int stencil, int blend = BLEND_PREMUL, int ref = 1);
+    VkPipeline make_pipeline(VkShaderModule frag, VkPipelineLayout layout, int stencil, int blend = BLEND_PREMUL, int ref = 1,
+                             VkRenderPass rp = VK_NULL_HANDLE);
     VkPipeline pass_pipeline(const FxPass& p);
-    VkPipeline pipeline(int mode, int stencil);
+    VkPipeline pipeline(int mode, int stencil, bool hdr = false);
     bool make_image(Tex& t, VkFormat format, int w, int h,
                     VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
     unsigned char* staging(size_t bytes, VkBuffer* buf, VkDeviceSize* off);
@@ -733,14 +742,16 @@ private:
         Tex tex;
         VkFramebuffer fb;
         unsigned last_used;
-        Target() : fb(VK_NULL_HANDLE), last_used(0) {}
+        bool hdr;     // half floats (HDR_FORMAT, its own render passes)
+        bool drawn;   // drawn since made: what a pass that keeps the target's pixels loads
+        Target() : fb(VK_NULL_HANDLE), last_used(0), hdr(false), drawn(false) {}
     };
     struct DepthBuf {
         VkImage image;
         VkDeviceMemory mem;
         VkImageView view;
     };
-    Target* target(unsigned id, int w, int h);
+    Target* target(unsigned id, int w, int h, bool hdr);
     Tex* sampled(int id);
     VkImageView depth_for(int w, int h);
     void destroy_target(Target& t);
@@ -761,6 +772,7 @@ private:
     VkRenderPass pass_load_;   // the screen again after a render texture's pass (kept, not cleared)
     VkRenderPass rt_pass_;     // a render texture: cleared, then sampled
     VkRenderPass rt_pass_load_;   // a render texture gone on in after a grab's copy (what it held drawn back in)
+    VkRenderPass rt_hdr_pass_, rt_hdr_pass_load_;   // the same two for half-float render textures
     std::map<unsigned, Target> targets_;
     std::map<std::pair<int, int>, DepthBuf> depths_;   // render textures' depth and stencil by size but the screen's
     VkCommandPool pool_;
@@ -771,15 +783,18 @@ private:
     VkPipelineLayout pipe_layout_;
     VkPipelineLayout ray_layout_;   // the light ray: three textures, its floats for the fragment stage
     VkPipelineLayout fx_layout_;    // the effects: two textures, twelve floats for the fragment stage
+    VkPipelineLayout fx3_layout_;   // the uber blit: three textures, twelve floats
     VkShaderModule vert_;
     VkShaderModule frags_[MODES], mask_frag_, pass_frags_[PASS_FRAGS];
     std::map<unsigned, VkPipeline> pass_pipes_;   // by fragment program, blend, stencil and reference
     VkPipeline pipes_[MODES][STENCIL_TESTS];   // made on first use but STENCIL_NONE's
+    VkPipeline hdr_pipes_[MODES];              // the blits' into half-float targets, made on first use
     VkPipeline mask_pipes_[2];
     VkImage depth_image_;
     VkDeviceMemory depth_mem_;
     VkImageView depth_view_;
     VkSampler sampler_;
+    VkSampler nearest_;   // half floats' (Xenos filters no float texture)
     VkBuffer vbuf_;
     VkDeviceMemory vmem_;
     unsigned char* vmap_;
@@ -1069,6 +1084,16 @@ bool Renderer::init() {
     a.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
     a.initialLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     if (!vk(vkCreateRenderPass(dev_, &rpi, NULL, &rt_pass_load_), "vkCreateRenderPass (render texture again)")) return false;
+    // Half-float render textures: the same two in HDR_FORMAT.
+    a.format = HDR_FORMAT;
+    a.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    a.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if (!vk(vkCreateRenderPass(dev_, &rpi, NULL, &rt_hdr_pass_), "vkCreateRenderPass (half-float render texture)")) return false;
+    a.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+    a.initialLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    if (!vk(vkCreateRenderPass(dev_, &rpi, NULL, &rt_hdr_pass_load_), "vkCreateRenderPass (half-float render texture again)"))
+        return false;
+    a.format = TARGET_FORMAT;
     views_.resize(count);
     fbs_.resize(count);
     for (uint32_t i = 0; i < count; ++i) {
@@ -1170,6 +1195,8 @@ bool Renderer::init() {
     ray_push[1].size = 48;
     pli.setLayoutCount = 2;
     if (!vk(vkCreatePipelineLayout(dev_, &pli, NULL, &fx_layout_), "vkCreatePipelineLayout (effects)")) return false;
+    pli.setLayoutCount = 3;
+    if (!vk(vkCreatePipelineLayout(dev_, &pli, NULL, &fx3_layout_), "vkCreatePipelineLayout (uber)")) return false;
     VkDescriptorPoolSize ps;
     ps.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
     ps.descriptorCount = 4096;
@@ -1188,6 +1215,8 @@ bool Renderer::init() {
     smi.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
     smi.addressModeU = smi.addressModeV = smi.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     if (!vk(vkCreateSampler(dev_, &smi, NULL, &sampler_), "vkCreateSampler")) return false;
+    smi.magFilter = smi.minFilter = VK_FILTER_NEAREST;
+    if (!vk(vkCreateSampler(dev_, &smi, NULL, &nearest_), "vkCreateSampler (nearest)")) return false;
 
     VkShaderModule vert = module(ch360_vert_spirv, CH360_VERT_SPIRV_BYTES);
     frags_[MODE_SPRITE] = module(sprite_frag_spirv, SPRITE_FRAG_SPIRV_BYTES);
@@ -1208,6 +1237,17 @@ bool Renderer::init() {
     frags_[MODE_BW] = module(bw_frag_spirv, BW_FRAG_SPIRV_BYTES);
     frags_[MODE_GRAIN] = module(filmgrain_frag_spirv, FILMGRAIN_FRAG_SPIRV_BYTES);
     frags_[MODE_BLUR7A] = module(blur7a_frag_spirv, BLUR7A_FRAG_SPIRV_BYTES);
+    frags_[MODE_BLOOM_PRE] = module(bloom_pre_frag_spirv, BLOOM_PRE_FRAG_SPIRV_BYTES);
+    frags_[MODE_BLOOM_DOWN] = module(bloom_down_frag_spirv, BLOOM_DOWN_FRAG_SPIRV_BYTES);
+    frags_[MODE_BLOOM_UP] = module(bloom_up_frag_spirv, BLOOM_UP_FRAG_SPIRV_BYTES);
+    frags_[MODE_DOF_COC] = module(dof_coc_frag_spirv, DOF_COC_FRAG_SPIRV_BYTES);
+    frags_[MODE_DOF_PRE] = module(dof_pre_frag_spirv, DOF_PRE_FRAG_SPIRV_BYTES);
+    frags_[MODE_BOKEH_M] = module(bokeh_m_frag_spirv, BOKEH_M_FRAG_SPIRV_BYTES);
+    frags_[MODE_BOKEH_L] = module(bokeh_l_frag_spirv, BOKEH_L_FRAG_SPIRV_BYTES);
+    frags_[MODE_DOF_POST] = module(dof_post_frag_spirv, DOF_POST_FRAG_SPIRV_BYTES);
+    frags_[MODE_UBER] = module(uber_frag_spirv, UBER_FRAG_SPIRV_BYTES);
+    frags_[MODE_BOKEH_S] = module(bokeh_s_frag_spirv, BOKEH_S_FRAG_SPIRV_BYTES);
+    frags_[MODE_BOKEH_XL] = module(bokeh_xl_frag_spirv, BOKEH_XL_FRAG_SPIRV_BYTES);
     pass_frags_[PF_SPRITE] = frags_[MODE_SPRITE];
     pass_frags_[PF_INV] = module(am_inv_frag_spirv, AM_INV_FRAG_SPIRV_BYTES);
     pass_frags_[PF_STRAIGHT] = module(am_straight_frag_spirv, AM_STRAIGHT_FRAG_SPIRV_BYTES);
@@ -1229,9 +1269,11 @@ bool Renderer::init() {
     pass_frags_[PF_MULFB] = module(mulfb_frag_spirv, MULFB_FRAG_SPIRV_BYTES);
     pass_frags_[PF_KITCHEN] = module(kitchen_frag_spirv, KITCHEN_FRAG_SPIRV_BYTES);
     pass_frags_[PF_TMP] = module(tmp_frag_spirv, TMP_FRAG_SPIRV_BYTES);
+    pass_frags_[PF_CHALICE] = module(chalice_frag_spirv, CHALICE_FRAG_SPIRV_BYTES);
     mask_frag_ = module(mask_frag_spirv, MASK_FRAG_SPIRV_BYTES);
     vert_ = vert;
     memset(pipes_, 0, sizeof(pipes_));
+    memset(hdr_pipes_, 0, sizeof(hdr_pipes_));
     // The sprites' pipelines now; the effects' when first drawn.
     for (int i = 0; i < FIRST_FX; ++i)
         if (!pipeline(i, STENCIL_NONE)) return false;
@@ -1256,11 +1298,18 @@ bool Renderer::init() {
     return true;
 }
 
-// A mode's pipeline with a stencil test, made the first time a frame asks for it.
-VkPipeline Renderer::pipeline(int mode, int stencil) {
+// A mode's pipeline with a stencil test, made the first time a frame asks for it; into a half-float target (hdr), the
+// blits' alone, unstenciled (Xenos's float targets don't blend; nothing else draws into one).
+VkPipeline Renderer::pipeline(int mode, int stencil, bool hdr) {
+    VkPipelineLayout layout = mode == MODE_LIGHTRAY ? ray_layout_ : mode == MODE_UBER ? fx3_layout_
+                            : mode >= FIRST_FX ? fx_layout_ : pipe_layout_;
+    if (hdr) {
+        if (mode < FIRST_BLIT || stencil != STENCIL_NONE) return VK_NULL_HANDLE;
+        if (!hdr_pipes_[mode]) hdr_pipes_[mode] = make_pipeline(frags_[mode], layout, STENCIL_NONE, BLEND_REPLACE, 1, rt_hdr_pass_);
+        return hdr_pipes_[mode];
+    }
     if (!pipes_[mode][stencil])
-        pipes_[mode][stencil] = make_pipeline(frags_[mode], mode == MODE_LIGHTRAY ? ray_layout_ : mode >= FIRST_FX ? fx_layout_ : pipe_layout_,
-                                              stencil, mode >= FIRST_BLIT ? BLEND_REPLACE : BLEND_PREMUL);
+        pipes_[mode][stencil] = make_pipeline(frags_[mode], layout, stencil, mode >= FIRST_BLIT ? BLEND_REPLACE : BLEND_PREMUL);
     return pipes_[mode][stencil];
 }
 
@@ -1282,7 +1331,7 @@ VkPipeline Renderer::pass_pipeline(const FxPass& p) {
 // writes ref, STENCIL_EQUAL draws where the stencil is ref (the game's stencil
 // masks). blend: premultiplied over, a blit's replace (Unity's Blend One
 // Zero), or one of the game's blend and mask shaders' states.
-VkPipeline Renderer::make_pipeline(VkShaderModule frag, VkPipelineLayout layout, int stencil, int blend, int ref) {
+VkPipeline Renderer::make_pipeline(VkShaderModule frag, VkPipelineLayout layout, int stencil, int blend, int ref, VkRenderPass rp) {
     VkPipelineShaderStageCreateInfo st[2];
     memset(st, 0, sizeof(st));
     st[0].sType = st[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -1410,7 +1459,7 @@ VkPipeline Renderer::make_pipeline(VkShaderModule frag, VkPipelineLayout layout,
     ci.pDepthStencilState = &dss;
     ci.pDynamicState = &ds;
     ci.layout = layout;
-    ci.renderPass = pass_;
+    ci.renderPass = rp ? rp : pass_;
     VkPipeline p = VK_NULL_HANDLE;
     vk(vkCreateGraphicsPipelines(dev_, VK_NULL_HANDLE, 1, &ci, NULL, &p), "vkCreateGraphicsPipelines");
     return p;
@@ -1507,7 +1556,7 @@ bool Renderer::make_image(Tex& t, VkFormat format, int w, int h, VkImageUsageFla
         return false;
     }
     VkDescriptorImageInfo ii;
-    ii.sampler = sampler_;
+    ii.sampler = format == HDR_FORMAT ? nearest_ : sampler_;
     ii.imageView = t.view;
     ii.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     VkWriteDescriptorSet wd;
@@ -1749,15 +1798,17 @@ VkImageView Renderer::depth_for(int w, int h) {
 
 // A render texture to draw into, made (or remade at a new size) on first use.
 // Its memory counts against the texture budget.
-Renderer::Target* Renderer::target(unsigned id, int w, int h) {
+Renderer::Target* Renderer::target(unsigned id, int w, int h, bool hdr) {
     if (w <= 0 || h <= 0 || w > 2048 || h > 2048) return NULL;
     Target& t = targets_[id];
     t.last_used = frame_no_;
-    if (t.tex.image && (t.tex.w != w || t.tex.h != h)) destroy_target(t);
+    if (t.tex.image && (t.tex.w != w || t.tex.h != h || t.hdr != hdr)) destroy_target(t);
     if (t.tex.image) return &t;
     if (frame_no_ < t.tex.retry_at) return NULL;
+    t.hdr = hdr;
+    t.drawn = false;
     VkImageView depth = depth_for(w, h);
-    if (!depth || !make_image(t.tex, TARGET_FORMAT, w, h, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT)) {
+    if (!depth || !make_image(t.tex, hdr ? HDR_FORMAT : TARGET_FORMAT, w, h, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT)) {
         t.tex.retry_at = frame_no_ + 120;
         logf("vk: no memory for render texture %u (%dx%d)", id, w, h);
         return NULL;
@@ -1766,7 +1817,7 @@ Renderer::Target* Renderer::target(unsigned id, int w, int h) {
     VkFramebufferCreateInfo fi;
     memset(&fi, 0, sizeof(fi));
     fi.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
-    fi.renderPass = rt_pass_;
+    fi.renderPass = hdr ? rt_hdr_pass_ : rt_pass_;
     fi.attachmentCount = 2;
     fi.pAttachments = fbv;
     fi.width = (uint32_t)w;
@@ -1780,7 +1831,8 @@ Renderer::Target* Renderer::target(unsigned id, int w, int h) {
     }
     unsigned free_mb, total_mb;
     memory_mb(&free_mb, &total_mb);
-    logf("vk: render texture %u, %dx%d; %u MB free, textures %u MB", id, w, h, free_mb, (unsigned)(texture_bytes_ >> 20));
+    logf("vk: render texture %u, %dx%d%s; %u MB free, textures %u MB", id, w, h, hdr ? " (half floats)" : "", free_mb,
+         (unsigned)(texture_bytes_ >> 20));
     return &t;
 }
 
@@ -2786,7 +2838,8 @@ void Renderer::frame(const ch360_frame* f) {
                 if (ax1 > ax0 && ay1 > ay0) fill[view.target ? 1 : 0] += (double)(ax1 - ax0) * (ay1 - ay0);
             }
             load_for(it.texture);
-            if (it.mode == 6 || it.mode == 17 || it.mode == 43)   // the light ray's two more textures, the film grain's overlay, the Kitchen's mask
+            // The light ray's two more textures, the film grain's overlay, the Kitchen's mask, the PostProcessing blits' own.
+            if (it.mode == 6 || it.mode == 17 || it.mode == 43 || (it.mode >= FIRST_POSTFX_MODE && it.mode <= LAST_POSTFX_MODE))
                 for (int k = 0; k < 2; ++k) load_for(it.textures[k]);
         }
     }
@@ -2902,6 +2955,8 @@ void Renderer::frame(const ch360_frame* f) {
     unsigned draws = 0;
     bool stencil_dirty = false;   // a mask has written the stencil since it was last cleared
     bool in_pass = false, screen_begun = false, skip_target = false;
+    bool cur_hdr = false;   // the target being drawn is half floats
+    bool hdr_logged = false;
     unsigned cur_target = 0;
     int pw = W, ph = H;
     float pc[4] = { 2.0f / W, -2.0f / H, -1.0f, 1.0f };
@@ -2931,6 +2986,7 @@ void Renderer::frame(const ch360_frame* f) {
         ++passes;
         cur_target = view.target;
         skip_target = false;
+        cur_hdr = false;
         VkClearValue clears[2];
         memset(clears, 0, sizeof(clears));
         clears[1].depthStencil.depth = 1.0f;
@@ -2947,12 +3003,16 @@ void Renderer::frame(const ch360_frame* f) {
             pc[0] = 2.0f / W; pc[1] = -2.0f / H; pc[2] = -1.0f; pc[3] = 1.0f;
             screen_begun = true;
         } else {
-            Target* t = target(view.target, (int)view.tw, (int)view.th);
+            Target* t = target(view.target, (int)view.tw, (int)view.th, (view.clear & 8) != 0);
             if (!t) {
                 skip_target = true;
                 return;
             }
-            rbi.renderPass = (view.clear & 4) ? rt_pass_load_ : rt_pass_;
+            // Its pixels kept (a grab's copy gone on from, a camera that doesn't clear): loaded, once it has some.
+            bool load = (view.clear & 4) && t->drawn;
+            cur_hdr = t->hdr;
+            rbi.renderPass = cur_hdr ? (load ? rt_hdr_pass_load_ : rt_hdr_pass_) : (load ? rt_pass_load_ : rt_pass_);
+            t->drawn = true;
             rbi.framebuffer = t->fb;
             pw = (int)view.tw;
             ph = (int)view.th;
@@ -3036,6 +3096,11 @@ void Renderer::frame(const ch360_frame* f) {
                 // The game's blend and mask shaders: the item drawn once per pass, each with its state.
                 const FxPasses& ps = PASSES[mode - FIRST_PASS_MODE];
                 if (ps.n == 0) continue;
+                if (cur_hdr) {   // their pipelines are the eight-bit targets'
+                    if (!hdr_logged) logf("vk: item mode %u into a half-float target (not drawn)", mode);
+                    hdr_logged = true;
+                    continue;
+                }
                 if (used + it.count > cap) break;
                 flush();
                 Tex* g = it.textures[0] >= 0 ? sampled(it.textures[0]) : NULL;   // a grab, the grab shaders'
@@ -3070,15 +3135,21 @@ void Renderer::frame(const ch360_frame* f) {
                 bound_set = VK_NULL_HANDLE;
                 continue;
             }
-            int m = mode < 20 ? (int)PIPE_MODE[mode] : (int)MODE_SPRITE;
+            int m = mode < 20 ? (int)PIPE_MODE[mode]
+                  : mode >= FIRST_POSTFX_MODE && mode <= LAST_POSTFX_MODE ? (int)(MODE_BLOOM_PRE + (mode - FIRST_POSTFX_MODE))
+                  : (int)MODE_SPRITE;
             VkPipeline pipe;
             if (mode == 7) {   // a sprite mask: the stencil alone
                 if (it.stencil != 1 && it.stencil != 2) continue;
                 pipe = mask_pipes_[it.stencil - 1];
                 stencil_dirty = true;
             } else {
-                pipe = pipeline(m, it.stencil == 3 ? STENCIL_INSIDE : it.stencil == 4 ? STENCIL_OUTSIDE : STENCIL_NONE);
-                if (!pipe) continue;
+                pipe = pipeline(m, it.stencil == 3 ? STENCIL_INSIDE : it.stencil == 4 ? STENCIL_OUTSIDE : STENCIL_NONE, cur_hdr);
+                if (!pipe) {
+                    if (cur_hdr && !hdr_logged) logf("vk: item mode %u into a half-float target (not drawn)", mode);
+                    if (cur_hdr) hdr_logged = true;
+                    continue;
+                }
             }
             if (drop_left > 0 && it.count >= drop_from) {
                 --drop_left;
@@ -3093,10 +3164,10 @@ void Renderer::frame(const ch360_frame* f) {
             }
             if (m == MODE_LIGHTRAY || m >= FIRST_FX) {
                 // A draw of its own: more textures and its floats (the light ray three textures and
-                // three floats; the effects two and twelve).
+                // three floats; the effects two and twelve; the uber blit three and twelve).
                 flush();
-                bool ray = m == MODE_LIGHTRAY;
-                VkPipelineLayout layout = ray ? ray_layout_ : fx_layout_;
+                bool ray = m == MODE_LIGHTRAY, three = ray || m == MODE_UBER;
+                VkPipelineLayout layout = ray ? ray_layout_ : m == MODE_UBER ? fx3_layout_ : fx_layout_;
                 Tex* e[2];
                 for (int k = 0; k < 2; ++k) {
                     e[k] = it.textures[k] >= 0 ? sampled(it.textures[k]) : NULL;
@@ -3104,10 +3175,21 @@ void Renderer::frame(const ch360_frame* f) {
                 }
                 VkDescriptorSet sets[3] = { t->set, e[0]->set, e[1]->set };
                 vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
-                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, ray ? 3 : 2, sets, 0, NULL);
+                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, three ? 3 : 2, sets, 0, NULL);
                 pushed = VK_NULL_HANDLE;
                 use_layout(layout);
-                vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 16, ray ? 16 : 48, it.params);
+                const float* params = it.params;
+                float bokeh[12];
+                if (m == MODE_BOKEH_S || m == MODE_BOKEH_M || m == MODE_BOKEH_L || m == MODE_BOKEH_XL) {
+                    // The bokeh's loop count after p0 (bokeh_s/m/l/xl.frag): an int in the block, which xost keeps
+                    // as a hardware loop (unrolled, the kernels need more than the 64 registers): the small
+                    // kernel's rings step by 2 pi / 5, the others' by 2 pi / 7.
+                    memcpy(bokeh, it.params, sizeof(bokeh));
+                    int32_t passes = m == MODE_BOKEH_S ? 5 : 7;
+                    memcpy(&bokeh[4], &passes, sizeof(passes));
+                    params = bokeh;
+                }
+                vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 16, ray ? 16 : 48, params);
                 g_memcpy(&ring[used], &f->vertices[it.first], it.count * sizeof(ch360_vertex));
                 vkCmdDraw(cmd, it.count, 1, (uint32_t)used, 0);
                 ++draws;

@@ -24,12 +24,11 @@ namespace Cuphead360.Engine
         static readonly HashSet<Texture> texChecked = new HashSet<Texture>(ReferenceEqualityComparer.Instance as IEqualityComparer<Texture>);
         static readonly HashSet<RenderTexture> drawn = new HashSet<RenderTexture>(ReferenceEqualityComparer.Instance as IEqualityComparer<RenderTexture>);
 
-        // Shaders a plain sprite draws as they are: Unity's sprite and UI defaults, unlit textures, and
-        // the Chalice recolour (it changes nothing unless the unlockable Chalice filter is on).
+        // Shaders a plain sprite draws as they are: Unity's sprite and UI defaults, unlit textures.
         static readonly HashSet<string> plainOk = new HashSet<string>
         {
             "Sprites/Default", "UI/Default", "UI/Default Font", "Unlit/Transparent", "Unlit/Texture", "Unlit/Transparent Cutout",
-            "Cuphead/Sprites/ChaliceRecolor", "GUI/Text Shader", "Sprites/Mask",
+            "GUI/Text Shader", "Sprites/Mask",
         };
 
         static void Report(string what, string where)

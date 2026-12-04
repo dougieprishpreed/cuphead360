@@ -81,6 +81,30 @@ namespace Cuphead360.Player
             return o?.ToString() ?? "null";
         }
 
+        /// <summary>Synthetic: TYPE.STATIC.MEMBER...FIELD = value, a field or property of what a static holds (the save's options).</summary>
+        static string SetPath(string path, string value)
+        {
+            var parts = path.Split('.');
+            var t = GameType(parts[0]);
+            if (t == null || parts.Length < 3) return "(no type " + parts[0] + ")";
+            MemberInfo m = null;
+            for (var k = t; k != null && m == null; k = k.BaseType)
+                m = (MemberInfo)k.GetField(parts[1], AnyMember) ?? k.GetProperty(parts[1], AnyMember);
+            object o = m is FieldInfo fi && fi.IsStatic ? fi.GetValue(null)
+                     : m is PropertyInfo pi && pi.GetMethod != null && pi.GetMethod.IsStatic ? pi.GetValue(null) : null;
+            for (int i = 2; i < parts.Length - 1 && o != null; i++) o = Get(o, parts[i]);
+            if (o == null) return path + " not found";
+            string last = parts[parts.Length - 1];
+            MemberInfo lm = null;
+            for (var k = o.GetType(); k != null && lm == null; k = k.BaseType)
+                lm = (MemberInfo)k.GetField(last, AnyMember) ?? k.GetProperty(last, AnyMember);
+            var ft = lm is FieldInfo lf ? lf.FieldType : lm is PropertyInfo lp && lp.SetMethod != null ? lp.PropertyType : null;
+            if (ft == null) return path + " not found (or read-only)";
+            object v = ft.IsEnum ? Enum.Parse(ft, value) : Convert.ChangeType(value, ft, System.Globalization.CultureInfo.InvariantCulture);
+            if (lm is FieldInfo sf) sf.SetValue(o, v); else ((PropertyInfo)lm).SetValue(o, v);
+            return "SYNTHETIC: " + path + " = " + value;
+        }
+
         /// <summary>Synthetic, as the equip menu's result: player one's weapons, super and charm.</summary>
         static string SetLoadout(string[] s)
         {

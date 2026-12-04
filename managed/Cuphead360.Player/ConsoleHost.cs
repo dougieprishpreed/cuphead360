@@ -1018,9 +1018,13 @@ namespace Cuphead360.Player
                 var cam = v.Camera;
                 bool clear = cam != null && (cam.ClearFlags == CameraClearFlags.SolidColor || cam.ClearFlags == CameraClearFlags.Skybox);
                 // 1 the colour; 2 depth and stencil (every clear flag but Nothing; the sprite masks' stencil)
-                ((uint*)vh)[4] = (clear ? 1u : 0u) | (cam != null && cam.ClearFlags != CameraClearFlags.Nothing ? 2u : 0u);
-                if (v.Resume) ((uint*)vh)[4] = 4u;   // 4: go on in the target with what it held (after a grab's copy)
+                uint flags = (clear ? 1u : 0u) | (cam != null && cam.ClearFlags != CameraClearFlags.Nothing ? 2u : 0u);
+                if (v.Resume) flags = 4u;   // 4: go on in the target with what it held (after a grab's copy)
+                else if (v.Keep) flags = 4u | (flags & 2u);   // what it held from the frames before (RenderList.View.Keep)
                 var bg = cam != null ? cam.Background : default;
+                if (v.Cleared) { flags = 3u; bg = v.ClearTo; }   // GL.Clear into it
+                if (v.Target != null && Effects.IsHdr(v.Target)) flags |= 8u;   // 8: a target of half floats
+                ((uint*)vh)[4] = flags;
                 vh[5] = bg.r; vh[6] = bg.g; vh[7] = bg.b; vh[8] = 1f;
                 // The target: 0 the screen, else a render texture (cleared with the camera's alpha).
                 ((uint*)vh)[9] = (uint)Effects.TargetId(v.Target);
@@ -1047,7 +1051,7 @@ namespace Cuphead360.Player
         //  16-21 A00 A01 B0 A10 A11 B1  22-25 clip x0 y0 x1 y1
         //  26/27 mode 6's shadow and sky glow textures  28-30 its t, textureWidth, textureSpeed
         //  31 sprite masks' stencil (RenderList.Item.SpriteStencil: 1 add, 2 remove for a mask, mode 7; 3 inside, 4 outside)
-        //  32-43 an effect's values (modes 8-17, Effects.cs); 26 mode 17's overlay texture
+        //  32-43 an effect's values (modes 8-17, 46-56, Effects.cs); 26/27 an effect's second and third textures (mode 17's overlay)
         //  44 the item's key (RenderList.Item.Key: the frame drawn in between matches items by it)
         const int ItemSlots = 45;
         static readonly int shadowTex = ShaderProps.Id("_ShadowTex"), skyGlowTex = ShaderProps.Id("_SkyGlowTex");
@@ -1091,6 +1095,7 @@ namespace Cuphead360.Player
                 if (it.Effect < 0) Effects.Params(it, (int)mode, p);
                 for (int k = 0; k < Effects.ParamCount; k++) f[32 + k] = p[k];
                 if (it.Tex2 != null) a[26] = TextureId(it.Tex2);
+                if (it.Tex3 != null) a[27] = TextureId(it.Tex3);
             }
             else for (int k = 0; k < Effects.ParamCount; k++) f[32 + k] = 0f;
             var pos = it.Screen ?? it.Local;

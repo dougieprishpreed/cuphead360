@@ -1522,7 +1522,7 @@ static const ch360_view* fold_frame(unsigned* count) {
                 fold_dropped++;
                 continue;                       /* already what it would write */
             }
-            w->clear = 1u;
+            w->clear = 1u | (w->clear & 8u);   /* a half-float target stays one */
             w->r = w->g = w->b = w->a = 0.0f;
             w->items = 0;
             fold_cleared++;

@@ -84,6 +84,8 @@ namespace Cuphead360.Engine
         public MethodInfo Awake, Start, Update, FixedUpdate, LateUpdate, OnEnable, OnDisable, OnDestroy;
         public MethodInfo OnTriggerEnter2D, OnTriggerStay2D, OnTriggerExit2D, OnCollisionEnter2D, OnCollisionStay2D, OnCollisionExit2D;
         public MethodInfo OnApplicationQuit, OnLevelWasLoaded, OnBecameVisible, OnBecameInvisible, OnWillRenderObject, OnRenderImage;
+        /// <summary>A camera's scripts' render messages (PostProcessingBehaviour sets its camera up in OnPreCull).</summary>
+        public MethodInfo OnPreCull, OnPreRender, OnPostRender;
         public bool StartIsCoroutine;
         /// <summary>The contact messages the type has: 1 a trigger message (OnTrigger*2D), 2 a collision message (OnCollision*2D).</summary>
         public byte Contacts;
@@ -104,6 +106,7 @@ namespace Cuphead360.Engine
                 OnApplicationQuit = Find(t, "OnApplicationQuit"), OnLevelWasLoaded = Find(t, "OnLevelWasLoaded", 1),
                 OnBecameVisible = Find(t, "OnBecameVisible"), OnBecameInvisible = Find(t, "OnBecameInvisible"),
                 OnWillRenderObject = Find(t, "OnWillRenderObject"), OnRenderImage = Find(t, "OnRenderImage", 2),
+                OnPreCull = Find(t, "OnPreCull"), OnPreRender = Find(t, "OnPreRender"), OnPostRender = Find(t, "OnPostRender"),
             };
             s.StartIsCoroutine = s.Start != null && typeof(IEnumerator).IsAssignableFrom(s.Start.ReturnType);
             s.Contacts = (byte)((s.OnTriggerEnter2D != null || s.OnTriggerStay2D != null || s.OnTriggerExit2D != null ? 1 : 0)
@@ -170,6 +173,8 @@ namespace Cuphead360.Engine
             go.ComponentsVersion++;
             PlayerLoop.Track(rec);
             if (rec.Messages.OnWillRenderObject != null) RenderList.WillRender.Add(rec);
+            if (rec.Messages.OnPreCull != null || rec.Messages.OnPreRender != null || rec.Messages.OnPostRender != null)
+                RenderList.CameraScripts.Add(rec);
             return rec;
         }
 

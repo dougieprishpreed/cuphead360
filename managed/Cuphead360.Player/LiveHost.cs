@@ -149,7 +149,7 @@ namespace Cuphead360.Player
         static readonly HashSet<KeyCode> keys = new HashSet<KeyCode>();
         static readonly InputFrame input = new InputFrame();
         static uint program;
-        static int uScreen, uMode, uTint, uTex, uTex2, uP0, uP1, uP2;
+        static int uScreen, uMode, uTint, uTex, uTex2, uTex3, uP0, uP1, uP2;
         static BindFn glBindFramebuffer; static GenFn glGenFramebuffers, glGenRenderbuffers; static BindFn glBindRenderbuffer;
         static RenderbufferStorageFn glRenderbufferStorage; static FramebufferRenderbufferFn glFramebufferRenderbuffer;
         static FramebufferTexture2DFn glFramebufferTexture2D; static BlendFuncSeparateFn glBlendFuncSeparate; static ActiveTextureFn glActiveTexture;
@@ -158,7 +158,9 @@ namespace Cuphead360.Player
         /// <summary>The framebuffer the screen's views draw into: the window's (0), or the offscreen one of a hidden run.</summary>
         static uint screenFb;
         /// <summary>Render textures by the engine's number: a framebuffer with a colour texture and depth/stencil.</summary>
-        static readonly Dictionary<int, (uint fb, uint tex, int w, int h)> targets = new Dictionary<int, (uint, uint, int, int)>();
+        static readonly Dictionary<int, (uint fb, uint tex, int w, int h, bool hdr)> targets = new Dictionary<int, (uint, uint, int, int, bool)>();
+        /// <summary>Render textures drawn since made (what a view that keeps a target's pixels goes on from).</summary>
+        static readonly HashSet<int> drawnTargets = new HashSet<int>();
         static readonly float[] effectParams = new float[Effects.ParamCount];
         static readonly Dictionary<string, (uint id, int version)> textures = new Dictionary<string, (uint, int)>();
         static string textureDir;
@@ -411,7 +413,7 @@ void main() { vUv = aUv; vCol = aCol; gl_Position = vec4(aPos / uScreen * 2.0 - 
         // Modes: 0 sprite/UI (tex*col), 1 screen blend, 2 multiply, 3 overlay, 4 alpha-only texture (fonts), 5 SDF text, 6 untextured,
         // 7 sprite mask; the effects as Effects.cs numbers them (8-10 premultiplied, 11-18 blits), as the console's shaders.
         const string FS = @"#version 120
-uniform sampler2D uTex; uniform sampler2D uTex2; uniform int uMode; uniform vec4 uTint; uniform vec4 uP0; uniform vec4 uP1; uniform vec4 uP2;
+uniform sampler2D uTex; uniform sampler2D uTex2; uniform sampler2D uTex3; uniform int uMode; uniform vec4 uTint; uniform vec4 uP0; uniform vec4 uP1; uniform vec4 uP2;
 varying vec2 vUv; varying vec4 vCol;
 float outside(vec2 uv) { return 1.0 - step(0.1, texture2D(uTex, uv).a); }
 vec3 blur7(vec2 d) {
@@ -430,6 +432,23 @@ vec4 blur7s(vec2 d, vec4 c, float t) {
 vec3 powc(vec3 x, float g) { return exp2(log2(max(x, vec3(1e-6))) * g); }
 vec3 unitRef(vec2 xy) { return vec3(xy, sqrt(max(0.0, 1.0 - dot(xy, xy)))); }
 vec3 rgb24(float v) { float r = floor(v / 65536.0); float g = floor((v - r * 65536.0) / 256.0); return vec3(r, g, v - r * 65536.0 - g * 256.0) / 255.0; }
+// PostProcessing v1 (bloom.frag ... uber.frag): the 3x3 tent, a prefilter tap, the median, linear, a bokeh tap.
+vec3 tent(sampler2D s, vec2 uv, vec2 t, float k) {
+  vec4 d = vec4(t, t) * vec4(1.0, 1.0, -1.0, 0.0) * k;
+  return (texture2D(s, uv - d.xy).rgb + texture2D(s, uv - d.wy).rgb * 2.0 + texture2D(s, uv - d.zy).rgb
+        + texture2D(s, uv + d.zw).rgb * 2.0 + texture2D(s, uv).rgb * 4.0 + texture2D(s, uv + d.xw).rgb * 2.0
+        + texture2D(s, uv + d.zy).rgb + texture2D(s, uv + d.wy).rgb * 2.0 + texture2D(s, uv + d.xy).rgb) * (1.0 / 16.0);
+}
+vec3 pre(vec2 uv) { return min(texture2D(uTex, uv).rgb, vec3(65504.0)); }
+vec3 med3(vec3 a, vec3 b, vec3 c) { return a + b + c - min(min(a, b), c) - max(max(a, b), c); }
+vec3 lin(vec3 c) { return c * (c * (c * 0.305306 + 0.682171) + 0.012523); }
+float mx3(vec3 c) { return max(c.r, max(c.g, c.b)); }
+void bk(vec2 k, vec4 c0, inout vec4 bg, inout vec4 fg) {
+  vec2 o = k * uP0.z; float d = length(o); float m = uP0.y + uP0.y;
+  vec4 s = texture2D(uTex, vUv + vec2(o.x * uP0.w, o.y));
+  bg += vec4(s.rgb, 1.0) * clamp((max(min(c0.a, s.a), 0.0) - d + m) / m, 0.0, 1.0);
+  fg += vec4(s.rgb, 1.0) * clamp((-s.a - d + m) / m, 0.0, 1.0) * step(uP0.y, -s.a);
+}
 void main() {
   vec4 t = texture2D(uTex, vUv);
   vec4 c = vCol * uTint;
@@ -526,6 +545,165 @@ void main() {
     float u = clamp(texture2D(uTex, vUv + uP1.zw).a * uP2.x - uP2.y, 0.0, 1.0) * clamp(d - outline * 0.5, 0.0, 1.0);
     gl_FragColor = col + vec4(rgb24(uP2.z) * ua, ua) * (u * (1.0 - col.a));
   }
+  else if (uMode >= 66 && uMode <= 74) {
+    // PostProcessing v1's blits (Effects 46-54; the console's bloom_pre.frag ... uber.frag), filtered by the hardware here.
+    if (uMode == 66) {   // Bloom prefilter
+      vec2 uv = vUv + uP0.xy;
+      vec3 m = pre(uv);
+      if (uP0.w > 0.5) m = med3(med3(m, pre(uv - vec2(uP2.x, 0.0)), pre(uv + vec2(uP2.x, 0.0))), pre(uv - vec2(0.0, uP2.y)), pre(uv + vec2(0.0, uP2.y)));
+      m = lin(m);
+      float br = mx3(m); float rq = clamp(br - uP1.x, 0.0, uP1.y); rq = uP1.z * rq * rq;
+      gl_FragColor = vec4(m * (max(rq, br - uP0.z) / max(br, 1e-5)), 0.0);
+    }
+    else if (uMode == 67) {   // Bloom downsample (Karis with uP0.z)
+      vec2 d = uP0.xy;
+      vec3 s1 = texture2D(uTex, vUv - d).rgb, s2 = texture2D(uTex, vUv + vec2(d.x, -d.y)).rgb;
+      vec3 s3 = texture2D(uTex, vUv + vec2(-d.x, d.y)).rgb, s4 = texture2D(uTex, vUv + d).rgb;
+      float w1 = 1.0 / (mx3(s1) + 1.0), w2 = 1.0 / (mx3(s2) + 1.0), w3 = 1.0 / (mx3(s3) + 1.0), w4 = 1.0 / (mx3(s4) + 1.0);
+      vec3 o = uP0.z > 0.5 ? (s1 * w1 + s2 * w2 + s3 * w3 + s4 * w4) / (w1 + w2 + w3 + w4) : (s1 + s2 + s3 + s4) * 0.25;
+      gl_FragColor = vec4(o, 0.0);
+    }
+    else if (uMode == 68) gl_FragColor = vec4(tent(uTex, vUv, uP0.xy, uP0.z) + texture2D(uTex2, vUv).rgb, 0.0);   // Bloom upsample
+    else if (uMode == 69) gl_FragColor = vec4(uP0.x);   // DoF CoC (one value)
+    else if (uMode == 70) {   // DoF prefilter
+      vec2 tx = uP0.xy; vec2 b = (floor(vUv / tx - 0.5) + 0.5) * tx;
+      vec2 u1 = b + vec2(tx.x, 0.0), u2 = b + vec2(0.0, tx.y), u3 = b + tx;
+      vec3 c0 = texture2D(uTex, b).rgb, c1 = texture2D(uTex, u1).rgb, c2 = texture2D(uTex, u2).rgb, c3 = texture2D(uTex, u3).rgb;
+      vec4 cc = vec4(texture2D(uTex2, b).r, texture2D(uTex2, u1).r, texture2D(uTex2, u2).r, texture2D(uTex2, u3).r) * 2.0 - 1.0;
+      vec4 w = abs(cc) / (vec4(mx3(c0), mx3(c1), mx3(c2), mx3(c3)) + 1.0);
+      vec3 avg = (c0 * w.x + c1 * w.y + c2 * w.z + c3 * w.w) / max(w.x + w.y + w.z + w.w, 1e-5);
+      float lo = min(min(cc.x, cc.y), min(cc.z, cc.w)), hi = max(max(cc.x, cc.y), max(cc.z, cc.w));
+      float coc = (hi < -lo ? lo : hi) * uP0.z;
+      float k = clamp(abs(coc) / (tx.y + tx.y), 0.0, 1.0);
+      gl_FragColor = vec4(lin(avg * (k * k * (3.0 - 2.0 * k))), coc);
+    }
+    else if (uMode == 71 || uMode == 72 || uMode == 75 || uMode == 76) {   // DoF bokeh: the small, medium, large and very large kernels (the game's tables)
+      vec4 c0 = t, bg = vec4(0.0), fg = vec4(0.0);
+      float f;
+      if (uMode == 75) {
+      bk(vec2(0.0, 0.0), c0, bg, fg); bk(vec2(0.545455, 0.0), c0, bg, fg); bk(vec2(0.168555, 0.518758), c0, bg, fg);
+      bk(vec2(-0.441282, 0.32061), c0, bg, fg); bk(vec2(-0.441282, -0.32061), c0, bg, fg);
+      bk(vec2(0.168555, -0.518758), c0, bg, fg); bk(vec2(1.0, 0.0), c0, bg, fg);
+      bk(vec2(0.809017, 0.587785), c0, bg, fg); bk(vec2(0.309017, 0.951057), c0, bg, fg);
+      bk(vec2(-0.309017, 0.951056), c0, bg, fg); bk(vec2(-0.809017, 0.587785), c0, bg, fg);
+      bk(vec2(-1.0, 0.0), c0, bg, fg); bk(vec2(-0.809017, -0.587785), c0, bg, fg);
+      bk(vec2(-0.309017, -0.951057), c0, bg, fg); bk(vec2(0.309017, -0.951056), c0, bg, fg);
+      bk(vec2(0.809017, -0.587785), c0, bg, fg);
+      f = 0.196350;
+      }
+      else if (uMode == 71) {
+      bk(vec2(0.0, 0.0), c0, bg, fg); bk(vec2(0.533333, 0.0), c0, bg, fg); bk(vec2(0.332528, 0.416977), c0, bg, fg);
+      bk(vec2(-0.118678, 0.519962), c0, bg, fg); bk(vec2(-0.480517, 0.231405), c0, bg, fg);
+      bk(vec2(-0.480517, -0.231405), c0, bg, fg); bk(vec2(-0.118678, -0.519962), c0, bg, fg);
+      bk(vec2(0.332528, -0.416977), c0, bg, fg); bk(vec2(1.0, 0.0), c0, bg, fg);
+      bk(vec2(0.900969, 0.433884), c0, bg, fg); bk(vec2(0.62349, 0.781832), c0, bg, fg);
+      bk(vec2(0.222521, 0.974928), c0, bg, fg); bk(vec2(-0.222521, 0.974928), c0, bg, fg);
+      bk(vec2(-0.62349, 0.781831), c0, bg, fg); bk(vec2(-0.900969, 0.433884), c0, bg, fg);
+      bk(vec2(-1.0, 0.0), c0, bg, fg); bk(vec2(-0.900969, -0.433884), c0, bg, fg);
+      bk(vec2(-0.62349, -0.781832), c0, bg, fg); bk(vec2(-0.222521, -0.974928), c0, bg, fg);
+      bk(vec2(0.222521, -0.974928), c0, bg, fg); bk(vec2(0.62349, -0.781832), c0, bg, fg);
+      bk(vec2(0.900969, -0.433884), c0, bg, fg);
+      f = 0.142800;
+      }
+      else if (uMode == 72) {
+      bk(vec2(0.0, 0.0), c0, bg, fg); bk(vec2(0.363636, 0.0), c0, bg, fg); bk(vec2(0.226724, 0.284302), c0, bg, fg);
+      bk(vec2(-0.080917, 0.354519), c0, bg, fg); bk(vec2(-0.327625, 0.157776), c0, bg, fg);
+      bk(vec2(-0.327625, -0.157776), c0, bg, fg); bk(vec2(-0.080917, -0.354519), c0, bg, fg);
+      bk(vec2(0.226724, -0.284302), c0, bg, fg); bk(vec2(0.681818, 0.0), c0, bg, fg);
+      bk(vec2(0.614297, 0.29583), c0, bg, fg); bk(vec2(0.425107, 0.533067), c0, bg, fg);
+      bk(vec2(0.151719, 0.664724), c0, bg, fg); bk(vec2(-0.151719, 0.664724), c0, bg, fg);
+      bk(vec2(-0.425107, 0.533067), c0, bg, fg); bk(vec2(-0.614297, 0.29583), c0, bg, fg);
+      bk(vec2(-0.681818, 0.0), c0, bg, fg); bk(vec2(-0.614297, -0.29583), c0, bg, fg);
+      bk(vec2(-0.425107, -0.533067), c0, bg, fg); bk(vec2(-0.151719, -0.664724), c0, bg, fg);
+      bk(vec2(0.151719, -0.664724), c0, bg, fg); bk(vec2(0.425107, -0.533067), c0, bg, fg);
+      bk(vec2(0.614297, -0.29583), c0, bg, fg); bk(vec2(1.0, 0.0), c0, bg, fg);
+      bk(vec2(0.955573, 0.294755), c0, bg, fg); bk(vec2(0.826239, 0.56332), c0, bg, fg);
+      bk(vec2(0.62349, 0.781832), c0, bg, fg); bk(vec2(0.365341, 0.930874), c0, bg, fg);
+      bk(vec2(0.07473, 0.997204), c0, bg, fg); bk(vec2(-0.222521, 0.974928), c0, bg, fg);
+      bk(vec2(-0.5, 0.866025), c0, bg, fg); bk(vec2(-0.733052, 0.680173), c0, bg, fg);
+      bk(vec2(-0.900969, 0.433884), c0, bg, fg); bk(vec2(-0.988831, 0.149042), c0, bg, fg);
+      bk(vec2(-0.988831, -0.149042), c0, bg, fg); bk(vec2(-0.900969, -0.433884), c0, bg, fg);
+      bk(vec2(-0.733052, -0.680173), c0, bg, fg); bk(vec2(-0.5, -0.866025), c0, bg, fg);
+      bk(vec2(-0.222521, -0.974928), c0, bg, fg); bk(vec2(0.07473, -0.997204), c0, bg, fg);
+      bk(vec2(0.365341, -0.930874), c0, bg, fg); bk(vec2(0.62349, -0.781832), c0, bg, fg);
+      bk(vec2(0.826239, -0.56332), c0, bg, fg); bk(vec2(0.955573, -0.294755), c0, bg, fg);
+      f = 0.073060;
+      }
+      else {
+      bk(vec2(0.0, 0.0), c0, bg, fg); bk(vec2(0.275862, 0.0), c0, bg, fg); bk(vec2(0.171997, 0.215678), c0, bg, fg);
+      bk(vec2(-0.061385, 0.268946), c0, bg, fg); bk(vec2(-0.248543, 0.119692), c0, bg, fg);
+      bk(vec2(-0.248543, -0.119692), c0, bg, fg); bk(vec2(-0.061385, -0.268946), c0, bg, fg);
+      bk(vec2(0.171997, -0.215678), c0, bg, fg); bk(vec2(0.517241, 0.0), c0, bg, fg);
+      bk(vec2(0.466018, 0.224423), c0, bg, fg); bk(vec2(0.322495, 0.404396), c0, bg, fg);
+      bk(vec2(0.115097, 0.504273), c0, bg, fg); bk(vec2(-0.115097, 0.504273), c0, bg, fg);
+      bk(vec2(-0.322495, 0.404396), c0, bg, fg); bk(vec2(-0.466018, 0.224423), c0, bg, fg);
+      bk(vec2(-0.517241, 0.0), c0, bg, fg); bk(vec2(-0.466018, -0.224423), c0, bg, fg);
+      bk(vec2(-0.322495, -0.404396), c0, bg, fg); bk(vec2(-0.115097, -0.504273), c0, bg, fg);
+      bk(vec2(0.115097, -0.504273), c0, bg, fg); bk(vec2(0.322495, -0.404396), c0, bg, fg);
+      bk(vec2(0.466018, -0.224423), c0, bg, fg); bk(vec2(0.758621, 0.0), c0, bg, fg);
+      bk(vec2(0.724917, 0.223607), c0, bg, fg); bk(vec2(0.626802, 0.427346), c0, bg, fg);
+      bk(vec2(0.472992, 0.593114), c0, bg, fg); bk(vec2(0.277155, 0.70618), c0, bg, fg);
+      bk(vec2(0.056692, 0.756499), c0, bg, fg); bk(vec2(-0.168809, 0.7396), c0, bg, fg);
+      bk(vec2(-0.37931, 0.656985), c0, bg, fg); bk(vec2(-0.556108, 0.515993), c0, bg, fg);
+      bk(vec2(-0.683494, 0.329153), c0, bg, fg); bk(vec2(-0.750148, 0.113066), c0, bg, fg);
+      bk(vec2(-0.750148, -0.113067), c0, bg, fg); bk(vec2(-0.683494, -0.329153), c0, bg, fg);
+      bk(vec2(-0.556108, -0.515993), c0, bg, fg); bk(vec2(-0.37931, -0.656985), c0, bg, fg);
+      bk(vec2(-0.168809, -0.7396), c0, bg, fg); bk(vec2(0.056692, -0.756499), c0, bg, fg);
+      bk(vec2(0.277156, -0.70618), c0, bg, fg); bk(vec2(0.472992, -0.593114), c0, bg, fg);
+      bk(vec2(0.626802, -0.427346), c0, bg, fg); bk(vec2(0.724917, -0.223607), c0, bg, fg);
+      bk(vec2(1.0, 0.0), c0, bg, fg); bk(vec2(0.974928, 0.222521), c0, bg, fg);
+      bk(vec2(0.900969, 0.433884), c0, bg, fg); bk(vec2(0.781832, 0.62349), c0, bg, fg);
+      bk(vec2(0.62349, 0.781832), c0, bg, fg); bk(vec2(0.433884, 0.900969), c0, bg, fg);
+      bk(vec2(0.222521, 0.974928), c0, bg, fg); bk(vec2(0.0, 1.0), c0, bg, fg);
+      bk(vec2(-0.222521, 0.974928), c0, bg, fg); bk(vec2(-0.433884, 0.900969), c0, bg, fg);
+      bk(vec2(-0.62349, 0.781831), c0, bg, fg); bk(vec2(-0.781832, 0.62349), c0, bg, fg);
+      bk(vec2(-0.900969, 0.433884), c0, bg, fg); bk(vec2(-0.974928, 0.222521), c0, bg, fg);
+      bk(vec2(-1.0, 0.0), c0, bg, fg); bk(vec2(-0.974928, -0.222521), c0, bg, fg);
+      bk(vec2(-0.900969, -0.433884), c0, bg, fg); bk(vec2(-0.781831, -0.62349), c0, bg, fg);
+      bk(vec2(-0.62349, -0.781832), c0, bg, fg); bk(vec2(-0.433883, -0.900969), c0, bg, fg);
+      bk(vec2(-0.222521, -0.974928), c0, bg, fg); bk(vec2(0.0, -1.0), c0, bg, fg);
+      bk(vec2(0.222521, -0.974928), c0, bg, fg); bk(vec2(0.433883, -0.900969), c0, bg, fg);
+      bk(vec2(0.62349, -0.781832), c0, bg, fg); bk(vec2(0.781831, -0.62349), c0, bg, fg);
+      bk(vec2(0.900969, -0.433884), c0, bg, fg); bk(vec2(0.974928, -0.222521), c0, bg, fg);
+      f = 0.044248;
+      }
+      vec3 bc = bg.rgb / (bg.a + (bg.a == 0.0 ? 1.0 : 0.0)), fc = fg.rgb / (fg.a + (fg.a == 0.0 ? 1.0 : 0.0));
+      float a = min(fg.a * f, 1.0);
+      gl_FragColor = vec4(mix(bc, fc, a), a);
+    }
+    else if (uMode == 73) {   // DoF postfilter
+      vec2 h = uP0.xy * 0.5;
+      gl_FragColor = (texture2D(uTex, vUv - h) + texture2D(uTex, vUv + vec2(h.x, -h.y)) + texture2D(uTex, vUv + vec2(-h.x, h.y)) + texture2D(uTex, vUv + h)) * 0.25;
+    }
+    else {   // 74 the uber shader: DoF, bloom, back to gamma
+      vec3 cc = lin(t.rgb);
+      vec4 d = texture2D(uTex3, vUv);
+      float coc = (uP1.z - 0.5) * 2.0 * uP1.y;
+      float k = clamp((coc - (uP0.x + uP0.x)) / (uP0.x + uP0.x), 0.0, 1.0); k = k * k * (3.0 - 2.0 * k);
+      if (uP0.z > 0.5) cc = mix(cc, d.rgb, k + d.a - k * d.a);
+      if (uP0.y > 0.5) cc += tent(uTex2, vUv, uP2.xy, uP1.x) * (uP0.w * 0.0625);
+      cc = clamp(cc, 0.0, 1.0);
+      gl_FragColor = vec4(max(1.055 * pow(cc, vec3(0.416667)) - 0.055, 0.0), 1.0);
+    }
+  }
+  else if (uMode == 61) {
+    // ChaliceRecolor (chalice.frag): the cream grey, the blue gold, by _RecolorFactor.
+    vec4 p = mix(vec4(t.b, t.g, -1.0, 2.0 / 3.0), vec4(t.g, t.b, 0.0, -1.0 / 3.0), step(t.b, t.g));
+    vec4 q = mix(vec4(p.x, p.y, p.w, t.r), vec4(t.r, p.y, p.z, p.x), step(p.x, t.r));
+    float d = q.x - min(q.w, q.y);
+    vec3 h = vec3(abs(q.z + (q.w - q.y) / (6.0 * max(d, 1e-6))), d / max(q.x, 1e-6), q.x);
+    vec3 n = h * inversesqrt(max(dot(h, h), 1e-12));
+    vec3 u = t.rgb * inversesqrt(max(dot(t.rgb, t.rgb), 1e-12));
+    float ha = dot(n, vec3(0.136547, 0.343266, 0.929259)), hb = dot(n, vec3(0.496589, 0.321275, 0.806338));
+    float hue = step(1e-6, d);
+    float ka = hue * (1.0 - step(ha, uP0.x)) * (1.0 - step(dot(u, vec3(0.657745, 0.615761, 0.433832)), uP0.x));
+    float kb = hue * (1.0 - step(hb, uP0.y)) * (1.0 - step(dot(u, vec3(0.434995, 0.571293, 0.695991)), uP0.y));
+    float grey = q.x + mix(0.031373, 0.011765, 1.0 - step(hb, ha));
+    vec3 gold = (q.x + 0.011765) * vec3(1.0, 0.823045, 0.164609);
+    vec3 rc = mix(mix(t.rgb, vec3(grey), ka), gold, kb);
+    vec4 o = vec4(mix(t.rgb, rc, uP0.z), t.a) * c;
+    gl_FragColor = vec4(o.rgb * o.a, o.a);
+  }
   else if (uMode == 58) { vec4 tc = t * c; gl_FragColor = vec4(1.0 + tc.a * (tc.rgb - 1.0), tc.a); }   // Sprites/MultiplyBlend (mulfb.frag)
   else if (uMode == 59) {
     // KitchenBasementPlayer (kitchen.frag): the mask's uv in the vertex colour, 16 bits each.
@@ -603,10 +781,11 @@ void main() {
             glUseProgram(program);
             uScreen = glGetUniformLocation(program, "uScreen"); uMode = glGetUniformLocation(program, "uMode");
             uTint = glGetUniformLocation(program, "uTint"); uTex = glGetUniformLocation(program, "uTex");
-            uTex2 = glGetUniformLocation(program, "uTex2"); uP0 = glGetUniformLocation(program, "uP0");
+            uTex2 = glGetUniformLocation(program, "uTex2"); uTex3 = glGetUniformLocation(program, "uTex3"); uP0 = glGetUniformLocation(program, "uP0");
             uP1 = glGetUniformLocation(program, "uP1"); uP2 = glGetUniformLocation(program, "uP2");
             glUniform1i(uTex, 0);
             glUniform1i(uTex2, 1);
+            glUniform1i(uTex3, 2);
             glEnableVertexAttribArray(0); glEnableVertexAttribArray(1); glEnableVertexAttribArray(2);
             glEnable(GL_BLEND);
             // Straight colour over, alpha accumulated as the console's premultiplied blend does (render textures keep it).
@@ -747,21 +926,25 @@ void main() {
         static float[] pos = new float[4096], uv = new float[4096];
         static byte[] col = new byte[8192];
 
-        /// <summary>A render texture's framebuffer, made (or remade at a new size) on first use.</summary>
-        static (uint fb, uint tex, int w, int h) Target(RenderTexture rt)
+        /// <summary>A render texture's framebuffer, made (or remade at a new size or format) on first use; half floats
+        /// for PostProcessing's float buffers (Effects.IsHdr).</summary>
+        static (uint fb, uint tex, int w, int h, bool hdr) Target(RenderTexture rt)
         {
             int id = Effects.TargetId(rt), w = Effects.Width(rt), h = Effects.Height(rt);
-            if (targets.TryGetValue(id, out var have) && have.w == w && have.h == h) return have;
+            bool hdr = Effects.IsHdr(rt);
+            if (targets.TryGetValue(id, out var have) && have.w == w && have.h == h && have.hdr == hdr) return have;
+            drawnTargets.Remove(id);
             glGenFramebuffers(1, out uint fb);
             glBindFramebuffer(GL_FRAMEBUFFER, fb);
             uint tex; glGenTextures(1, &tex);
             glBindTexture(GL_TEXTURE_2D, tex);
             Params();
-            glTexImage2D(GL_TEXTURE_2D, 0, (int)GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, null);
+            if (hdr) glTexImage2D(GL_TEXTURE_2D, 0, 0x881A /* RGBA16F */, w, h, 0, GL_RGBA, 0x140B /* HALF_FLOAT */, null);
+            else glTexImage2D(GL_TEXTURE_2D, 0, (int)GL_RGBA, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, null);
             glFramebufferTexture2D(GL_FRAMEBUFFER, 0x8CE0 /* COLOR_ATTACHMENT0 */, GL_TEXTURE_2D, tex, 0);
             glGenRenderbuffers(1, out uint ds); glBindRenderbuffer(GL_RENDERBUFFER, ds); glRenderbufferStorage(GL_RENDERBUFFER, 0x88F0 /* DEPTH24_STENCIL8 */, w, h);
             glFramebufferRenderbuffer(GL_FRAMEBUFFER, 0x821A /* DEPTH_STENCIL_ATTACHMENT */, GL_RENDERBUFFER, ds);
-            return targets[id] = (fb, tex, w, h);
+            return targets[id] = (fb, tex, w, h, hdr);
         }
 
         static void Draw(List<RenderList.View> views, int ww, int wh)
@@ -779,7 +962,8 @@ void main() {
             foreach (var v in views)
             {
                 // A render texture's run of views starts cleared (transparent), but where it goes on after a
-                // grab's copy (Resume); the screen keeps what it has.
+                // grab's copy (Resume) or keeps its pixels (Keep: a camera that doesn't clear, once it has some);
+                // a GL.Clear's view (Cleared) clears it to that colour. The screen keeps what it has.
                 if (first || !ReferenceEquals(v.Target, current))
                 {
                     current = v.Target;
@@ -798,9 +982,14 @@ void main() {
                         glViewport(0, 0, t.w, t.h);
                         sx = sy = 1;
                         glUniform2f(uScreen, t.w, t.h);
-                        glClearColor(0, 0, 0, 0);
+                        int tid = Effects.TargetId(current);
+                        bool keep = v.Resume || (v.Keep && drawnTargets.Contains(tid));
+                        drawnTargets.Add(tid);
+                        if (v.Cleared) glClearColor(v.ClearTo.r, v.ClearTo.g, v.ClearTo.b, v.ClearTo.a);
+                        else glClearColor(0, 0, 0, 0);
                         glStencilMask(0xFF);
-                        if (!v.Resume) glClear(GL_COLOR_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+                        if (v.Cleared || !keep) glClear(GL_COLOR_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+                        else glClear(GL_STENCIL_BUFFER_BIT);
                     }
                     glEnable(GL_SCISSOR_TEST);
                     first = false;
@@ -829,7 +1018,7 @@ void main() {
         /// <summary>The table with each pass's band or cap (p2.xy), as console/xsdk/main.cpp's PASSES.</summary>
         static (int, uint, uint, uint, uint, bool, bool, int, int, float, float)[][] Bands((int prog, uint sf, uint df, uint sfa, uint dfa, bool revRgb, bool noColor, int stencil, int sref)[][] t)
         {
-            var r = new (int, uint, uint, uint, uint, bool, bool, int, int, float, float)[t.Length + 9][];
+            var r = new (int, uint, uint, uint, uint, bool, bool, int, int, float, float)[t.Length + 10][];
             for (int i = 0; i < t.Length; i++) r[i] = Array.ConvertAll(t[i], x => (x.prog, x.sf, x.df, x.sfa, x.dfa, x.revRgb, x.noColor, x.stencil, x.sref, 0f, 0f));
             // 30 StencilMaskMulti: 9-14 by the mask's alpha band; 31 the reversed masked sprite: whole under 9, capped in each band; 32 the clearer.
             var multi = new (int, uint, uint, uint, uint, bool, bool, int, int, float, float)[6];
@@ -849,6 +1038,7 @@ void main() {
             r[t.Length + 6] = new[] { (50, 1u, 0x0301u, 0u, 1u, false, false, 0, 0, 0f, 0f) };       // 42 Additive (Soft), alpha kept
             r[t.Length + 7] = new[] { (59, 1u, 0x0303u, 1u, 0x0303u, false, false, 0, 0, 0f, 0f) };  // 43 KitchenBasementPlayer
             r[t.Length + 8] = new[] { (60, 1u, 0x0303u, 1u, 0x0303u, false, false, 0, 0, 0f, 0f) };  // 44 TMP distance-field text
+            r[t.Length + 9] = new[] { (61, 1u, 0x0303u, 1u, 0x0303u, false, false, 0, 0, 0f, 0f) };  // 45 ChaliceRecolor
             return r;
         }
 
@@ -941,8 +1131,10 @@ void main() {
                 var p = it.Effect >= 0 ? it.P : effectParams;
                 if (it.Effect < 0) Effects.Params(it, mode, p);
                 glUniform4f(uP0, p[0], p[1], p[2], p[3]); glUniform4f(uP1, p[4], p[5], p[6], p[7]); glUniform4f(uP2, p[8], p[9], p[10], p[11]);
-                glActiveTexture(0x84C1);   // TEXTURE1: the film grain's overlay
+                glActiveTexture(0x84C1);   // TEXTURE1: the film grain's overlay, the PostProcessing blits' second
                 glBindTexture(GL_TEXTURE_2D, it.Tex2 != null ? Texture(it.Tex2, out _) : 0);
+                glActiveTexture(0x84C2);   // TEXTURE2: the uber blit's depth of field
+                glBindTexture(GL_TEXTURE_2D, it.Tex3 != null ? Texture(it.Tex3, out _) : 0);
                 glActiveTexture(0x84C0);
                 if (Effects.IsBlit(mode)) glDisable(GL_BLEND);
                 else glBlendFuncSeparate(GL_ONE, GL_ONE_MINUS_SRC_ALPHA, GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
@@ -953,7 +1145,8 @@ void main() {
                 for (int i = 0; i < n; i++) col[i * 4 + 3] = (byte)(col[i * 4 + 3] * Mathf.Clamp01(tint.a));
             if (mode == 1 || mode == 2 || mode == 3) tint = Effects.BlendColor(tint, MaterialState.Of(it.Material), mode);
             glUniform4f(uTint, tint.r, tint.g, tint.b, tint.a);
-            glUniform1i(uMode, mode);
+            // PostProcessing's blits (46-54) are programs 66-74 here (40-61 are the passes').
+            glUniform1i(uMode, mode >= Effects.FirstPostFx && mode <= Effects.LastPostFx ? mode + 20 : mode);
             glBindTexture(GL_TEXTURE_2D, tex);
             bool stenciled = ItemStencil(it);
             fixed (float* pp = pos) fixed (float* up = uv) fixed (byte* cp = col)

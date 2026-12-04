@@ -92,7 +92,8 @@ typedef struct ch360_item {
 
 /* A view: its rect in its target's pixels (from the bottom left), clear (1
  * the colour, 2 depth and stencil, 4 go on in the target with what it held:
- * after a grab's copy) and colour, its items; the target: 0 the
+ * after a grab's copy, or from the frames before; 8 the target holds half
+ * floats) and colour, its items; the target: 0 the
  * screen, else a render texture's number (CH360_RT_BASE + it as a texture),
  * tw x th pixels, cleared with alpha a. */
 typedef struct ch360_view {

@@ -284,8 +284,9 @@ namespace Cuphead360.Player
                             Next(fld != null ? "SYNTHETIC: PlayerManager.player1IsMugman " + (s.Length > 1 && s[1] == "on") : "PlayerManager.player1IsMugman not found");
                             continue;
                         }
-                    case "set":   // set TYPE.FIELD VALUE: a game static, for the forced sweep (King Dice's board at its end)
+                    case "set":   // set TYPE.FIELD VALUE: a game static, for the forced sweep (King Dice's board at its end); TYPE.STATIC.FIELD... what it holds
                         {
+                            if (s.Length > 2 && s[1].Split('.').Length > 2) { Next(SetPath(s[1], s[2])); continue; }
                             int dot = s.Length > 2 ? s[1].LastIndexOf('.') : -1;
                             var fld = dot > 0 ? GameType(s[1].Substring(0, dot))?.GetField(s[1].Substring(dot + 1), BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Static) : null;
                             if (fld == null) { Next(s.Length > 1 ? s[1] + " not found" : "set needs TYPE.FIELD VALUE"); continue; }

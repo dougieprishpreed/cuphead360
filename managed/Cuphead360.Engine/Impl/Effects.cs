@@ -51,7 +51,26 @@ namespace Cuphead360.Engine
         /// <summary>Hidden/BlurWithAlpha passes 1-4: the seven taps along P0-1, alpha blurred too.</summary>
         public const int Blur7Alpha = 18;
         public const int FirstBlit = Copy;
-        public static bool IsBlit(int mode) => mode >= Copy && mode <= Blur7Alpha;
+        public static bool IsBlit(int mode) => (mode >= Copy && mode <= Blur7Alpha) || (mode >= FirstPostFx && mode <= LastPostFx);
+        /// <summary>
+        /// PostProcessing v1's bloom and depth of field (Hidden/Post FX/Bloom, Depth Of Field, Uber Shader), blits
+        /// from the game's own programs (gamma colour space): the glow behind title text (GlowText: the results'
+        /// Simple tooltip on the DLC bosses and in other languages, the map's title cards in other languages).
+        /// The bloom: its prefilter (P0 xy the uv offset, z the threshold, w anti-flicker; P1 xyz the curve; P2 xy
+        /// the source's texel; _AutoExposure is the white texture: eye adaptation is off in the profiles run, the
+        /// results' two and the title cards'), downsample (P0 xy the texel, z the Karis average) and upsample (P0 xy
+        /// the texel, z the sample scale; P1 xy _BaseTex's texel; Tex2 _BaseTex). The depth of field: its CoC (P0 x,
+        /// the same everywhere: the camera depth texture holds the far plane, as no sprite or text writes depth),
+        /// prefilter (P0 xy the texel, z _MaxCoC; Tex2 the CoC), the bokeh of the four kernel sizes (pass 3 + the
+        /// profile's kernelSize: the results' Medium and Large, the title cards' VeryLarge; P0 xy the texel, z
+        /// _MaxCoC, w _RcpAspect) and postfilter (P0 xy the texel). The uber shader's BLOOM and
+        /// DEPTH_OF_FIELD (P0 x the source's texel height, y bloom, z depth of field, w the intensity; P1 x the
+        /// sample scale, y _MaxCoC, z the CoC; P2 xy the bloom's texel, zw the depth of field's; Tex2 _BloomTex,
+        /// Tex3 _DepthOfFieldTex). The bloom and depth of field buffers are half floats (DefaultHDR).
+        /// </summary>
+        public const int BloomPrefilter = 46, BloomDown = 47, BloomUp = 48, DofCoc = 49, DofPrefilter = 50, DofBokehMedium = 51,
+            DofBokehLarge = 52, DofPostfilter = 53, PostFxUber = 54, DofBokehSmall = 55, DofBokehVeryLarge = 56;
+        public const int FirstPostFx = BloomPrefilter, LastPostFx = DofBokehVeryLarge;
         /// <summary>Sprites/Color/Overlay (the HUD's cards): the colour overlaid on the texel, both halves chosen by its red.</summary>
         public const int ColorOverlay = 19;
         // The game's blend and mask shaders, drawn in their passes with their blend and stencil states (the
@@ -106,8 +125,15 @@ namespace Cuphead360.Engine
         /// underlay's scale, bias, rgb (24 bits), alpha (0: none). _FaceColor's rgb is in the tint.
         /// </summary>
         public const int TmpSdf = 44;
+        /// <summary>
+        /// Cuphead/Sprites/ChaliceRecolor (Ms. Chalice's costume, the options' Chalice filter: PlayerRecolorHandler
+        /// sets the shared material's _RecolorFactor): texels near a cream (hue and rgb past _Threshold) turn grey,
+        /// near a blue (past _ThresholdShoes) gold, mixed in by _RecolorFactor (0: a plain sprite). P0-2 the two
+        /// thresholds and _RecolorFactor.
+        /// </summary>
+        public const int ChaliceRecolor = 45;
         /// <summary>The last of the pass modes (the hosts' pass tables).</summary>
-        public const int LastPassMode = TmpSdf;
+        public const int LastPassMode = ChaliceRecolor;
         public static bool IsPassMode(int mode) => mode >= AlphaMask && mode <= LastPassMode;
         public const int ParamCount = 12;
 
@@ -130,6 +156,7 @@ namespace Cuphead360.Engine
             ["Cuphead/SpriteBlendDynamic/ScreenIgnoreColor"] = ScreenIgnoreColor,
             ["Cuphead/Sprites/MultiplyBlend"] = MultiplyFramebuffer, ["Cuphead/Sprites/ScreenBlend"] = ScreenFramebuffer,
             ["Particles/Additive (Soft)"] = AdditiveSoft, ["Sprites/KitchenBasementPlayer"] = KitchenPlayer,
+            ["Cuphead/Sprites/ChaliceRecolor"] = ChaliceRecolor,
         };
 
         // ------------------------------------------------------------ shaders
@@ -212,14 +239,15 @@ namespace Cuphead360.Engine
             greenId = ShaderProps.Id("_Green"), blueId = ShaderProps.Id("_Blue"), screenId = ShaderProps.Id("_Screen"), uvTransformId = ShaderProps.Id("_UV_Transform"),
             overlayId = ShaderProps.Id("_Overlay"), thresholdId = ShaderProps.Id("_Threshold"), threshold2Id = ShaderProps.Id("_Threshold2"),
             threshold3Id = ShaderProps.Id("_Threshold3"), includeBlacksId = ShaderProps.Id("_IncludeBlacks"), blackThresholdId = ShaderProps.Id("_BlackThreshold"),
-            colorAId = ShaderProps.Id("_ColorA"), colorBId = ShaderProps.Id("_ColorB"), amountAId = ShaderProps.Id("_AmountA"), amountBId = ShaderProps.Id("_AmountB");
+            colorAId = ShaderProps.Id("_ColorA"), colorBId = ShaderProps.Id("_ColorB"), amountAId = ShaderProps.Id("_AmountA"), amountBId = ShaderProps.Id("_AmountB"),
+            thresholdShoesId = ShaderProps.Id("_ThresholdShoes"), recolorFactorId = ShaderProps.Id("_RecolorFactor");
         static readonly int[] referenceIds = { ShaderProps.Id("_ReferenceColor1"), ShaderProps.Id("_ReferenceColor2"), ShaderProps.Id("_ReferenceColor3") };
         public static readonly int MaskTexId = ShaderProps.Id("_MaskTex");
 
         static float F(MaterialState ms, int id, float def) => ms != null && ms.Floats.TryGetValue(id, out float v) ? v : def;
         static Vector4 V(MaterialState ms, int id, Vector4 def) => ms != null && ms.Vectors.TryGetValue(id, out var v) ? v : def;
 
-        /// <summary>A sprite effect's values (modes 8-10, 24-25, 35-39, 43) from the item's material, into p (ParamCount floats).</summary>
+        /// <summary>A sprite effect's values (modes 8-10, 24-25, 35-39, 43, 45) from the item's material, into p (ParamCount floats).</summary>
         public static void Params(RenderList.Item it, int mode, float[] p)
         {
             Array.Clear(p, 0, p.Length);
@@ -275,6 +303,10 @@ namespace Cuphead360.Engine
                 var a = V(ms, colorAId, Vector4.one); var b = V(ms, colorBId, Vector4.one);
                 p[0] = a.x; p[1] = a.y; p[2] = a.z; p[3] = F(ms, amountAId, 0f);
                 p[4] = b.x; p[5] = b.y; p[6] = b.z; p[7] = F(ms, amountBId, 0f);
+            }
+            else if (mode == ChaliceRecolor)
+            {
+                p[0] = F(ms, thresholdId, 1f); p[1] = F(ms, thresholdShoesId, 1f); p[2] = F(ms, recolorFactorId, 1f);
             }
         }
 
@@ -401,9 +433,110 @@ namespace Cuphead360.Engine
                 ms.Textures.TryGetValue(overlayId, out tex2);
                 return FilmGrain;
             }
+            if (shader.StartsWith("Hidden/Post FX/"))
+            {
+                int pf = PostFxMode(ms, shader, pass, src, w, h, tx, ty, p, ref tex2);
+                if (pf >= 0) return pf;
+            }
             if (warnedBlits.Add(shader + "/" + pass)) Log.Line($"EFFECT not drawn yet: {shader} pass {pass} (copied)");
             return Copy;
         }
+
+        static readonly int curveId = ShaderProps.Id("_Curve"), prefilterOffsId = ShaderProps.Id("_PrefilterOffs"),
+            sampleScaleId = ShaderProps.Id("_SampleScale"), baseTexId = ShaderProps.Id("_BaseTex"),
+            bloomTexId = ShaderProps.Id("_BloomTex"), bloomSettingsId = ShaderProps.Id("_Bloom_Settings"), distanceId = ShaderProps.Id("_Distance"),
+            lensCoeffId = ShaderProps.Id("_LensCoeff"), maxCocId = ShaderProps.Id("_MaxCoC"), rcpMaxCocId = ShaderProps.Id("_RcpMaxCoC"),
+            rcpAspectId = ShaderProps.Id("_RcpAspect"), cocTexId = ShaderProps.Id("_CoCTex"), dofTexId = ShaderProps.Id("_DepthOfFieldTex"),
+            dofCocTexId = ShaderProps.Id("_DepthOfFieldCoCTex"), dofParamsId = ShaderProps.Id("_DepthOfFieldParams");
+
+        /// <summary>The CoC each depth-of-field CoC texture was filled with this frame (one value: see PostFxUber).</summary>
+        static readonly Dictionary<RenderTexture, float> cocValues = new Dictionary<RenderTexture, float>(ReferenceEqualityComparer.Instance as IEqualityComparer<RenderTexture>);
+        static RenderTexture blitDst;
+        /// <summary>The camera whose image effects run (its far plane: the depth texture's every pixel).</summary>
+        static NCamera fxCamera;
+
+        static Texture T(MaterialState ms, int id) => ms != null && ms.Textures.TryGetValue(id, out var t) ? t : null;
+
+        static float TexelX(Texture t) { int w = t != null ? Width(t) : 0; return w > 0 ? 1f / w : 0f; }
+        static float TexelY(Texture t) { int h = t != null ? Height(t) : 0; return h > 0 ? 1f / h : 0f; }
+
+        /// <summary>A PostProcessing v1 blit's mode and values (BloomPrefilter...PostFxUber); -1: not one drawn yet.</summary>
+        static int PostFxMode(MaterialState ms, string shader, int pass, Texture src, int w, int h, float tx, float ty, float[] p, ref Texture tex2)
+        {
+            bool Kw(string k) => ms.Keywords.Contains(k);
+            if (shader == "Hidden/Post FX/Bloom")
+            {
+                bool af = Kw("ANTI_FLICKER");
+                if (pass == 0)
+                {
+                    var curve = V(ms, curveId, Vector4.zero);
+                    float offs = F(ms, prefilterOffsId, 0f);
+                    p[0] = tx * offs; p[1] = ty * offs; p[2] = F(ms, thresholdId, 0f); p[3] = af ? 1f : 0f;
+                    p[4] = curve.x; p[5] = curve.y; p[6] = curve.z;
+                    p[8] = tx; p[9] = ty;
+                    // _AutoExposure: the white texture (the profiles leave eye adaptation off), so not bound.
+                    return BloomPrefilter;
+                }
+                if (pass == 1 || pass == 2) { p[0] = tx; p[1] = ty; p[2] = pass == 1 && af ? 1f : 0f; return BloomDown; }
+                if (pass == 3)
+                {
+                    tex2 = T(ms, baseTexId);
+                    p[0] = tx; p[1] = ty; p[2] = F(ms, sampleScaleId, 1f);
+                    p[4] = TexelX(tex2); p[5] = TexelY(tex2);
+                    return BloomUp;
+                }
+                return -1;
+            }
+            if (shader == "Hidden/Post FX/Depth Of Field")
+            {
+                if (pass == 0)
+                {
+                    // LinearEyeDepth of the camera depth texture: the far plane everywhere (cleared; nothing the game
+                    // draws writes depth). The CoC: (depth - _Distance) * _LensCoeff / depth, 0.5 at none.
+                    float far = fxCamera?.Far ?? 1000f, dist = F(ms, distanceId, 10f);
+                    float coc = (far - dist) * F(ms, lensCoeffId, 0f) / Math.Max(far, 1e-5f);
+                    p[0] = Mathf.Clamp01(coc * 0.5f * F(ms, rcpMaxCocId, 1f) + 0.5f);
+                    if (blitDst != null) cocValues[blitDst] = p[0];
+                    return DofCoc;
+                }
+                if (pass == 2)
+                {
+                    tex2 = T(ms, cocTexId);
+                    p[0] = tx; p[1] = ty; p[2] = F(ms, maxCocId, 0f);
+                    return DofPrefilter;
+                }
+                if (pass >= 3 && pass <= 6)
+                {
+                    // The bokeh filter: pass 3 + the profile's kernelSize (Small, Medium, Large, VeryLarge).
+                    p[0] = tx; p[1] = ty; p[2] = F(ms, maxCocId, 0f); p[3] = F(ms, rcpAspectId, 1f);
+                    return pass == 3 ? DofBokehSmall : pass == 4 ? DofBokehMedium : pass == 5 ? DofBokehLarge : DofBokehVeryLarge;
+                }
+                if (pass == 7) { p[0] = tx; p[1] = ty; return DofPostfilter; }
+                return -1;
+            }
+            if (shader == "Hidden/Post FX/Uber Shader" && pass == 0)
+            {
+                // The keywords PostProcessingBehaviour can set; the game's glow profiles found so far set BLOOM and
+                // DEPTH_OF_FIELD (any other falls back to a copy, logged).
+                foreach (var k in ms.Keywords)
+                    if (k != "BLOOM" && k != "DEPTH_OF_FIELD" && k != "UNITY_COLORSPACE_GAMMA") return -1;
+                bool bloom = Kw("BLOOM"), dof = Kw("DEPTH_OF_FIELD");
+                var bt = bloom ? T(ms, bloomTexId) : null;
+                var dt = dof ? T(ms, dofTexId) : null;
+                var settings = V(ms, bloomSettingsId, Vector4.zero);
+                p[0] = ty; p[1] = bloom ? 1f : 0f; p[2] = dof ? 1f : 0f; p[3] = settings.y;
+                p[4] = settings.x; p[5] = V(ms, dofParamsId, Vector4.zero).z;
+                p[6] = dof && T(ms, dofCocTexId) is RenderTexture ct && cocValues.TryGetValue(ct, out float cv) ? cv : 0.5f;
+                p[8] = TexelX(bt); p[9] = TexelY(bt); p[10] = TexelX(dt); p[11] = TexelY(dt);
+                tex2 = bt;
+                pendingTex3 = dt;
+                return PostFxUber;
+            }
+            return -1;
+        }
+
+        /// <summary>The uber shader's third texture, for Blit to put on its item.</summary>
+        static Texture pendingTex3;
 
         // ------------------------------------------------------------ render textures
 
@@ -425,29 +558,44 @@ namespace Cuphead360.Engine
             public RenderTexture Rt;
             public int W, H, LastFrame;
             public bool InUse;
+            /// <summary>Half floats (a DefaultHDR or other float format asked for): the hosts' float targets.</summary>
+            public bool Hdr;
         }
         static readonly List<Temp> temps = new List<Temp>();
 
-        /// <summary>RenderTexture.GetTemporary: a free one of that size, or a new one (kept for the frames after).</summary>
-        public static RenderTexture GetTemporary(int w, int h)
+        /// <summary>RenderTexture.GetTemporary: a free one of that size (and of half floats or not), or a new one (kept for the frames after).</summary>
+        public static RenderTexture GetTemporary(int w, int h, bool hdr = false)
         {
             w = Math.Max(1, w); h = Math.Max(1, h);
             foreach (var t in temps)
-                if (!t.InUse && t.W == w && t.H == h) { t.InUse = true; t.LastFrame = Clock.FrameCount; return t.Rt; }
+                if (!t.InUse && t.W == w && t.H == h && t.Hdr == hdr) { t.InUse = true; t.LastFrame = Clock.FrameCount; return t.Rt; }
             var rt = Lifecycle.NewManaged<RenderTexture>();
-            Objects.Register(rt, new NAsset(), "TempBuffer " + (temps.Count + 1) + " " + w + "x" + h, persistent: true);
+            Objects.Register(rt, new NAsset(), "TempBuffer " + (temps.Count + 1) + " " + w + "x" + h + (hdr ? " half" : ""), persistent: true);
             Icalls.UnityEngine_RenderTexture__Internal_SetWidth(rt, w);
             Icalls.UnityEngine_RenderTexture__Internal_SetHeight(rt, h);
-            temps.Add(new Temp { Rt = rt, W = w, H = h, InUse = true, LastFrame = Clock.FrameCount });
+            temps.Add(new Temp { Rt = rt, W = w, H = h, InUse = true, LastFrame = Clock.FrameCount, Hdr = hdr });
             return rt;
         }
+
+        /// <summary>A temporary of half floats (the hosts draw it into a float target, sampled without filtering on the console).</summary>
+        public static bool IsHdr(RenderTexture rt)
+        {
+            if (rt == null) return false;
+            foreach (var t in temps) if (ReferenceEquals(t.Rt, rt)) return t.Hdr;
+            return false;
+        }
+
+        /// <summary>The formats PostProcessing's buffers ask for that are floats (DefaultHDR is ARGBHalf on Windows).</summary>
+        public static bool IsFloatFormat(RenderTextureFormat f) => f == RenderTextureFormat.ARGBHalf || f == RenderTextureFormat.DefaultHDR
+            || f == RenderTextureFormat.ARGBFloat || f == RenderTextureFormat.RGFloat || f == RenderTextureFormat.RGHalf
+            || f == RenderTextureFormat.RFloat || f == RenderTextureFormat.RHalf || f == RenderTextureFormat.RGB111110Float;
 
         /// <summary>A free temporary of that size that none of <paramref name="taken"/> is (a grab's copy: RenderList.SplitForGrabs).</summary>
         public static RenderTexture GetTemporaryExcept(int w, int h, HashSet<RenderTexture> taken)
         {
             w = Math.Max(1, w); h = Math.Max(1, h);
             foreach (var t in temps)
-                if (!t.InUse && t.W == w && t.H == h && !taken.Contains(t.Rt)) { t.InUse = true; t.LastFrame = Clock.FrameCount; return t.Rt; }
+                if (!t.InUse && t.W == w && t.H == h && !t.Hdr && !taken.Contains(t.Rt)) { t.InUse = true; t.LastFrame = Clock.FrameCount; return t.Rt; }
             var rt = Lifecycle.NewManaged<RenderTexture>();
             Objects.Register(rt, new NAsset(), "TempBuffer " + (temps.Count + 1) + " " + w + "x" + h, persistent: true);
             Icalls.UnityEngine_RenderTexture__Internal_SetWidth(rt, w);
@@ -496,6 +644,9 @@ namespace Cuphead360.Engine
         {
             int first = RenderList.ViewCount;
             Recording = true;
+            fxCamera = null;
+            var comps = b.GameObject.Components;
+            for (int i = 0; i < comps.Count && fxCamera == null; i++) fxCamera = comps[i] as NCamera;
             fxArgs[0] = src; fxArgs[1] = dst;
             try { b.Messages.OnRenderImage.Invoke(b.Managed, fxArgs); }
             catch (TargetInvocationException e) { Exceptions.Report(e.InnerException ?? e, b, "OnRenderImage"); }
@@ -563,7 +714,10 @@ namespace Cuphead360.Engine
             it.Texture = src;
             it.Material = mat;
             it.P ??= new float[ParamCount];
+            blitDst = dst; pendingTex3 = null;
             it.Effect = BlitMode(mat, pass, src, it.P, out it.Tex2);
+            it.Tex3 = pendingTex3;
+            blitDst = null; pendingTex3 = null;
         }
 
         internal static void BeginFrame() { }
@@ -573,7 +727,15 @@ namespace Cuphead360.Engine
     public static partial class Icalls
     {
         public static RenderTexture UnityEngine_RenderTexture__INTERNAL_CALL_GetTemporary_Internal(ref RenderTextureDescriptor desc)
-            => Effects.GetTemporary(desc.width, desc.height);
+            => Effects.GetTemporary(desc.width, desc.height, Effects.IsFloatFormat(desc.colorFormat));
+        // RenderTexture.active (GlowText clears its glow texture through it) and GL.Clear into it: a clear view first next frame.
+        static RenderTexture activeRt;
+        public static RenderTexture UnityEngine_RenderTexture__get_active() => activeRt;
+        public static void UnityEngine_RenderTexture__set_active(RenderTexture value) => activeRt = value;
+        public static void UnityEngine_GL__GLClear_Injected(bool clearDepth, bool clearColor, ref Color backgroundColor, float depth)
+        {
+            if (clearColor && activeRt != null) RenderList.ClearNextFrame(activeRt, backgroundColor);
+        }
         public static void UnityEngine_RenderTexture__ReleaseTemporary(RenderTexture temp) => Effects.ReleaseTemporary(temp);
         public static void UnityEngine_RenderTexture__Internal_CreateRenderTexture(RenderTexture rt)
         {

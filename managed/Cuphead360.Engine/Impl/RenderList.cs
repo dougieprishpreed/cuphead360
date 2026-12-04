@@ -108,6 +108,8 @@ namespace Cuphead360.Engine
             public float[] P;
             /// <summary>A second texture the effect samples (the film grain's overlay).</summary>
             public Texture Tex2;
+            /// <summary>A third (the post-processing uber shader's depth of field).</summary>
+            public Texture Tex3;
             // Arrays this item fills, kept for its next use from the pool.
             internal Vector2[] OwnScreen, OwnUv;
             internal Color32[] OwnColors;
@@ -141,7 +143,7 @@ namespace Cuphead360.Engine
             var it = pool[pooled++];
             it.BaseName = ""; it.Suffix = null; it.SpriteName = null; it.Texture = null; it.Material = null; it.Screen = null; it.Local = null; it.Uv = null; it.Colors = null;
             it.Triangles = null; it.Tint = Color.white; it.Layer = it.Order = 0; it.Depth = 0; it.Sequence = 0; it.Kind = "sprite"; it.GoLayer = 0;
-            it.Stencil = null; it.SpriteStencil = 0; it.Effect = -1; it.Tex2 = null; it.Key = 0;
+            it.Stencil = null; it.SpriteStencil = 0; it.Effect = -1; it.Tex2 = null; it.Tex3 = null; it.Key = 0;
             return it;
         }
 
@@ -150,7 +152,7 @@ namespace Cuphead360.Engine
             if (viewsUsed == viewPool.Count) viewPool.Add(new View());
             var v = viewPool[viewsUsed++];
             v.Camera = cam; v.PixelRect = rect; v.Items.Clear();
-            v.Target = target; v.IsBlit = false; v.Group = group; v.Resume = false;
+            v.Target = target; v.IsBlit = false; v.Group = group; v.Resume = false; v.Keep = false; v.Cleared = false;
             return v;
         }
 
@@ -181,10 +183,45 @@ namespace Cuphead360.Engine
             public int Group;
             /// <summary>Goes on in its target with what it held (after a grab's copy): no clear.</summary>
             public bool Resume;
+            /// <summary>
+            /// The frame's first view of a render texture (not a temporary; after its GL.Clear's) whose camera
+            /// doesn't clear the colour: it draws over what the texture held, as Unity keeps a render texture's
+            /// pixels (GlowText's glow camera clears depth only: its one bloomed frame stays under the text).
+            /// </summary>
+            public bool Keep;
+            /// <summary>GL.Clear into RenderTexture.active (no items): the target cleared to ClearTo.</summary>
+            public bool Cleared;
+            public Color ClearTo;
+        }
+
+        static readonly List<(RenderTexture rt, Color c)> pendingClears = new List<(RenderTexture, Color)>();
+
+        /// <summary>GL.Clear with a render texture active: cleared at the start of the next frame's list (before its cameras).</summary>
+        public static void ClearNextFrame(RenderTexture rt, Color c) => pendingClears.Add((rt, c));
+
+        static readonly HashSet<RenderTexture> keptSeen = new HashSet<RenderTexture>(ReferenceEqualityComparer.Instance as IEqualityComparer<RenderTexture>);
+
+        /// <summary>
+        /// Each render texture's first view this frame after its GL.Clear's (if any): Keep where its camera leaves
+        /// the colour (see View.Keep), so it draws over what the clear left (the console begins each view's pass).
+        /// </summary>
+        static void MarkKept()
+        {
+            keptSeen.Clear();
+            foreach (var v in views)
+            {
+                if (v.Target == null || v.Cleared || !keptSeen.Add(v.Target)) continue;
+                var cam = v.Camera;
+                v.Keep = !v.IsBlit && !v.Resume && !v.Cleared && cam != null && !Effects.IsTemporary(v.Target)
+                    && cam.ClearFlags != CameraClearFlags.SolidColor && cam.ClearFlags != CameraClearFlags.Skybox;
+            }
         }
 
         public static Camera Current;
         static readonly bool traceUi = Environment.GetEnvironmentVariable("CH360_TRACE_UI") == "1";
+        /// <summary>CH360_TRACE_CAMS=1: each change in the frame's live cameras, in the log.</summary>
+        static readonly bool traceCams = Environment.GetEnvironmentVariable("CH360_TRACE_CAMS") == "1";
+        static string lastCams = "";
 
         /// <summary>
         /// A camera's view and projection, taken once a frame: WorldToViewport
@@ -226,12 +263,16 @@ namespace Cuphead360.Engine
 
         /// <summary>Behaviours with OnWillRenderObject (SpriteErrorManager: the hand-drawn error frames).</summary>
         public static readonly List<NBehaviour> WillRender = new List<NBehaviour>();
+        /// <summary>Behaviours with OnPreCull, OnPreRender or OnPostRender (PostProcessingBehaviour): Unity sends them to
+        /// the enabled scripts on each camera's GameObject as that camera renders.</summary>
+        public static readonly List<NBehaviour> CameraScripts = new List<NBehaviour>();
         static readonly List<NCamera> callbackCams = new List<NCamera>();
 
         /// <summary>
-        /// Before a frame is drawn, each camera in depth order: Camera.onPreCull, OnWillRenderObject on the
-        /// scripts of each renderer it sees, Camera.onPreRender (TextMesh Pro rebuilds its text meshes there).
-        /// Every frame, drawn or not, so the game runs the same with and without a renderer.
+        /// Before a frame is drawn, each camera in depth order: Camera.onPreCull and its scripts' OnPreCull,
+        /// OnWillRenderObject on the scripts of each renderer it sees, Camera.onPreRender (TextMesh Pro rebuilds its
+        /// text meshes there) and its scripts' OnPreRender. Every frame, drawn or not, so the game runs the same with
+        /// and without a renderer.
         /// </summary>
         public static void PreRender()
         {
@@ -241,10 +282,12 @@ namespace Cuphead360.Engine
             // Cameras with a target texture first (Unity renders them before the others), each by depth.
             callbackCams.Sort((a, b) => a.Target != null != (b.Target != null) ? (a.Target != null ? -1 : 1) : a.Depth.CompareTo(b.Depth));
             if (WillRender.Count > 0) WillRender.RemoveAll(b => b.Destroyed);
+            if (CameraScripts.Count > 0) CameraScripts.RemoveAll(b => b.Destroyed);
             foreach (var cam in callbackCams)
             {
                 var managed = (Camera)cam.Managed;
                 Camera.onPreCull?.Invoke(managed);
+                SendCameraScripts(cam, 0);
                 if (WillRender.Count > 0)
                 {
                     var xf = CamXform.Of(cam);
@@ -258,14 +301,35 @@ namespace Cuphead360.Engine
                     }
                 }
                 Camera.onPreRender?.Invoke(managed);
+                SendCameraScripts(cam, 1);
             }
         }
 
-        /// <summary>After the frame: Camera.onPostRender for the same cameras.</summary>
+        /// <summary>After the frame: Camera.onPostRender and the scripts' OnPostRender for the same cameras.</summary>
         public static void PostRender()
         {
-            if (Camera.onPostRender == null) return;
-            foreach (var cam in callbackCams) if (!cam.Destroyed) Camera.onPostRender((Camera)cam.Managed);
+            if (Camera.onPostRender == null && CameraScripts.Count == 0) return;
+            foreach (var cam in callbackCams)
+                if (!cam.Destroyed)
+                {
+                    Camera.onPostRender?.Invoke((Camera)cam.Managed);
+                    SendCameraScripts(cam, 2);
+                }
+        }
+
+        /// <summary>A camera's enabled scripts' OnPreCull (0), OnPreRender (1) or OnPostRender (2).</summary>
+        static void SendCameraScripts(NCamera cam, int which)
+        {
+            for (int i = 0; i < CameraScripts.Count; i++)
+            {
+                var b = CameraScripts[i];
+                if (b.Destroyed || !b.Enabled || !ReferenceEquals(b.GameObject, cam.GameObject)) continue;
+                var m = which == 0 ? b.Messages.OnPreCull : which == 1 ? b.Messages.OnPreRender : b.Messages.OnPostRender;
+                if (m == null) continue;
+                try { m.Invoke(b.Managed, null); }
+                catch (System.Reflection.TargetInvocationException e)
+                { Exceptions.Report(e.InnerException ?? e, b, which == 0 ? "OnPreCull" : which == 1 ? "OnPreRender" : "OnPostRender"); }
+            }
         }
 
         /// <summary>Whether a camera sees the GameObject's sprite (its box through the camera, as the culling in SpriteItem).</summary>
@@ -832,6 +896,11 @@ namespace Cuphead360.Engine
             views.Clear(); renderers.Clear(); canvases.Clear(); masks.Clear(); meshRenderers.Clear();
             var cams = Icalls.LiveCameras();
             cams.Sort((a, b) => a.Depth.CompareTo(b.Depth));   // stable: creation order breaks ties
+            if (traceCams)
+            {
+                string names = string.Join(", ", cams.ConvertAll(c => c.GameObject.Name));
+                if (names != lastCams) { Log.Line($"TRACE cams frame {Clock.FrameCount}: {names}"); lastCams = names; }
+            }
             bool interacts = false;
             foreach (var sr in Typed.SpriteRenderers)
                 if (sr.Enabled && sr.Sprite != null && sr.GameObject != null && sr.GameObject.ActiveInHierarchy)
@@ -859,6 +928,13 @@ namespace Cuphead360.Engine
             // screen's; each by depth.
             group = 0;
             screenTarget = null;
+            foreach (var (rt, c) in pendingClears)
+            {
+                var cv = NewView(null, new Rect(0, 0, Effects.Width(rt), Effects.Height(rt)), rt);
+                cv.Cleared = true; cv.ClearTo = c;
+                views.Add(cv);
+            }
+            pendingClears.Clear();
             foreach (var cam in cams) if (cam.Target != null) CameraViews(cam, false);
             int lastScreen = -1;
             for (int i = 0; i < cams.Count; i++) if (cams[i].Target == null) lastScreen = i;
@@ -885,6 +961,7 @@ namespace Cuphead360.Engine
                     foreach (var it in CanvasItems(null, default, cv)) { it.Sequence = oseq++; overlay.Items.Add(it); }
             if (overlay.Items.Count > 0) views.Add(overlay);
             DropUnseenTargets();
+            MarkKept();
             Effects.FinishFrame();
             if (VertStats) CountCorners(views);
             return views;
@@ -1068,22 +1145,33 @@ namespace Cuphead360.Engine
         /// <summary>
         /// A camera drawing into a texture nothing else samples this frame (the Knight's glow between
         /// flashes) is left out: Unity draws it anyway, but nothing shows it, and on the console each such
-        /// view is a pass of its own and a copy out of eDRAM.
+        /// view is a pass of its own and a copy out of eDRAM. Not a camera that keeps its texture's colour
+        /// (Depth only, Nothing) and draws something there, itself or by its image effects: that stays for
+        /// the frames after. The title cards' CameraGlow blooms its text in the one frame the glow starts,
+        /// before the card fades in to show it, then keeps the glow.
         /// </summary>
         static void DropUnseenTargets()
         {
-            ownerGroup.Clear(); seenGroups.Clear();
+            ownerGroup.Clear(); seenGroups.Clear(); keepingGroups.Clear();
             foreach (var v in views)
-                if (!v.IsBlit && v.Camera != null && v.Camera.Target != null) ownerGroup[v.Camera.Target] = v.Group;
+                if (!v.IsBlit && v.Camera != null && v.Camera.Target != null)
+                {
+                    ownerGroup[v.Camera.Target] = v.Group;
+                    if (v.Camera.ClearFlags != CameraClearFlags.SolidColor && v.Camera.ClearFlags != CameraClearFlags.Skybox) keepingGroups.Add(v.Group);
+                }
             if (ownerGroup.Count == 0) return;
             foreach (var v in views)
+            {
+                if (v.Items.Count > 0 && keepingGroups.Contains(v.Group)) seenGroups.Add(v.Group);
                 foreach (var it in v.Items)
                 {
                     if (it.Texture is RenderTexture rt && ownerGroup.TryGetValue(rt, out int g) && g != v.Group) seenGroups.Add(g);
                     if (it.Tex2 is RenderTexture rt2 && ownerGroup.TryGetValue(rt2, out int g2) && g2 != v.Group) seenGroups.Add(g2);
                 }
+            }
             views.RemoveAll(v => ownerGroup.ContainsValue(v.Group) && !seenGroups.Contains(v.Group));
         }
+        static readonly HashSet<int> keepingGroups = new HashSet<int>();
 
         static readonly Comparison<Item> drawOrder = (a, b) =>
         {
@@ -1628,6 +1716,9 @@ namespace Cuphead360.Engine
                       .Append(",\"size\":[").Append(Effects.Width(v.Target)).Append(',').Append(Effects.Height(v.Target)).Append("]}");
                 if (v.IsBlit) sb.Append(",\"blit\":true");
                 if (v.Resume) sb.Append(",\"resume\":true");
+                if (v.Keep) sb.Append(",\"keep\":true");
+                if (v.Cleared) sb.Append(",\"cleared\":[").Append(F(v.ClearTo.r)).Append(',').Append(F(v.ClearTo.g)).Append(',').Append(F(v.ClearTo.b)).Append(',').Append(F(v.ClearTo.a)).Append(']');
+                if (v.Target != null && Effects.IsHdr(v.Target)) sb.Append(",\"half\":true");
                 if (c != null) sb.Append(",\"background\":[").Append(F(c.Background.r)).Append(',').Append(F(c.Background.g)).Append(',').Append(F(c.Background.b)).Append(',').Append(F(c.Background.a)).Append(']');
                 sb.Append(",\"items\":[");
                 for (int ii = 0; ii < v.Items.Count; ii++)
@@ -1669,6 +1760,8 @@ namespace Cuphead360.Engine
                         if (t2 != null)
                             sb.Append(",\"tex2\":{\"file\":").Append(S(t2.File.Path)).Append(",\"path\":").Append(t2.PathId)
                               .Append(",\"name\":").Append(S(Tree.Str(t2.Tree, "m_Name"))).Append(",\"size\":[").Append(Icalls.TextureWidth(it.Tex2)).Append(',').Append(Icalls.TextureHeight(it.Tex2)).Append("]}");
+                        else if (it.Tex2 is RenderTexture rt2) sb.Append(",\"tex2\":{\"rt\":").Append(Effects.TargetId(rt2)).Append('}');
+                        if (it.Tex3 is RenderTexture rt3) sb.Append(",\"tex3\":{\"rt\":").Append(Effects.TargetId(rt3)).Append('}');
                     }
                     if (it.SpriteStencil != 0) sb.Append(",\"spriteStencil\":").Append(it.SpriteStencil);
                     var tc = Effects.BlendColor(it.Tint, ms, mode);   // the colour the hosts draw with (SpriteBlendDynamic's _Amount)
