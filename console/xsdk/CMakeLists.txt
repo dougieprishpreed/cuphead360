@@ -86,6 +86,67 @@ if(CH360_RELEASE)
     set_property(SOURCE "${CONSOLE}/xsdk/main.cpp" "${CONSOLE}/ch360_imports.c" APPEND PROPERTY COMPILE_DEFINITIONS CH360_RELEASE)
 endif()
 
+# The hot code in the middle of .text (cuphead360.ld, xsdk's script with rules ahead of its `*(.text .text.*)`): the
+# first half of the rarely-run files (by their C's size), then the files of the functions that run often (the C stage's
+# -O2 files: m6_player.s<10 digits>.c), the runtime, main.cpp and the libraries, then the rest. A branch reaches 32 MB
+# and .text is ~57 MB: in archive order the hot files sat between their -Os twins across the whole image, and ld sent
+# 123,025 calls through stubs of its own (lis, addi, mtctr, bctr), 37,000 of them to the GC's write barrier and the
+# allocator, which a510041's layout put 50-51 MB in (fb25c1e's 99,319; a 0.3 MB change moved them). From the middle
+# every caller is within reach. CH360_LAYOUT=OFF: xsdk's own order.
+option(CH360_LAYOUT "the hot code in the middle of .text" ON)
+if(CH360_LAYOUT)
+    string(REGEX MATCH "-T [^ ]*xsdk\\.ld" LD_FLAG "${CMAKE_EXE_LINKER_FLAGS}")
+    if(NOT LD_FLAG)
+        message(FATAL_ERROR "the link flags name no -T <xsdk.ld> to replace: ${CMAKE_EXE_LINKER_FLAGS}")
+    endif()
+    string(SUBSTRING "${LD_FLAG}" 3 -1 XSDK_LD)
+    set(TEXT_RULE "*(.text .text.*)")
+    file(READ "${XSDK_LD}" LD_TEXT)
+    string(FIND "${LD_TEXT}" "${TEXT_RULE}" TEXT_AT)
+    string(FIND "${LD_TEXT}" "${TEXT_RULE}" TEXT_LAST REVERSE)
+    if(TEXT_AT EQUAL -1 OR NOT TEXT_AT EQUAL TEXT_LAST)
+        message(FATAL_ERROR "${XSDK_LD}: not one ${TEXT_RULE} for the layout's rules to go before")
+    endif()
+    file(GLOB COLD_C "${CH360_PLAYER_C}/*_cold.c")
+    list(SORT COLD_C)
+    set(COLD_TOTAL 0)
+    foreach(F ${COLD_C})
+        file(SIZE "${F}" S)
+        math(EXPR COLD_TOTAL "${COLD_TOTAL} + ${S}")
+    endforeach()
+    math(EXPR COLD_HALF "${COLD_TOTAL} / 2")
+    set(LAYOUT_RULES "\t\t/* the first half of the rarely-run files */\n")
+    set(COLD_SUM 0)
+    set(COLD_FIRST 0)
+    foreach(F ${COLD_C})
+        file(SIZE "${F}" S)
+        math(EXPR COLD_NEXT "${COLD_SUM} + ${S}")
+        if(COLD_NEXT GREATER COLD_HALF)
+            break()
+        endif()
+        set(COLD_SUM ${COLD_NEXT})
+        get_filename_component(N "${F}" NAME)
+        string(APPEND LAYOUT_RULES "\t\t*libch360_player.a:${N}.obj(.text .text.*)\n")
+        math(EXPR COLD_FIRST "${COLD_FIRST} + 1")
+    endforeach()
+    string(APPEND LAYOUT_RULES "\t\t/* the hot code, the runtime, the host and the libraries */\n"
+        "\t\t*libch360_player.a:m6_player.s??????????.c.obj(.text .text.*)\n"
+        "\t\t*libch360_player.a:srt_*.c.obj(.text .text.*)\n"
+        "\t\t*libch360_player.a:ch360_*.c.obj(.text .text.*)\n"
+        "\t\t*main.cpp.obj(.text .text.*)\n"
+        "\t\t*big_alloc.c.obj(.text .text.*)\n"
+        "\t\t*libm.a:*(.text .text.*)\n\t\t*libc.a:*(.text .text.*)\n\t\t*libgcc.a:*(.text .text.*)\n"
+        "\t\t*libstdc++.a:*(.text .text.*)\n\t\t*libxsdk.a:*(.text .text.*)\n\t\t*libvulkan4xenon.a:*(.text .text.*)\n"
+        "\t\t/* the rest: the other rarely-run files */\n")
+    string(REPLACE "${TEXT_RULE}" "${LAYOUT_RULES}\t\t${TEXT_RULE}" LD_TEXT "${LD_TEXT}")
+    file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/cuphead360.ld" "${LD_TEXT}")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${XSDK_LD}")
+    string(REPLACE "${LD_FLAG}" "-T ${CMAKE_CURRENT_BINARY_DIR}/cuphead360.ld" CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS}")
+    list(LENGTH COLD_C COLD_COUNT)
+    message(STATUS "cuphead360: the hot code after ${COLD_FIRST} of ${COLD_COUNT} rarely-run files (${CMAKE_CURRENT_BINARY_DIR}/cuphead360.ld)")
+    set_property(TARGET cuphead360 APPEND PROPERTY LINK_DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/cuphead360.ld")
+endif()
+
 target_link_libraries(cuphead360 PRIVATE ch360_player "${VULKAN4XENON}/build/libvulkan4xenon.a")
 set_property(TARGET cuphead360 APPEND PROPERTY LINK_DEPENDS "${VULKAN4XENON}/build/libvulkan4xenon.a")
 target_link_options(cuphead360 PRIVATE "-Wl,--gc-sections,--no-warn-execstack,-Map,${CMAKE_CURRENT_BINARY_DIR}/cuphead360.map")

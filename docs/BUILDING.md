@@ -122,7 +122,13 @@ plays every level. The list is made with `tools\sample_native.py --raw
 `work\managed\hot_functions.txt`. With it the C stage splits each file
 into its often-run functions and a `_cold.c` twin for the rest; without
 it, or with `--no-cold-os`, every function stays -O2. A function the list
-doesn't name (new since it was sampled) stays -O2. `python tools\build_console.py --stage xsdk --test64` on that C makes
+doesn't name (new since it was sampled) stays -O2. The console build
+links the often-run files, the runtime and the C libraries in the middle
+of the code, between the two halves of the `_cold` files: a PowerPC call
+reaches 32 MB and the code is about 57 MB, so from the middle every call
+into them is direct (the linker sends farther calls through stubs of its
+own). `-DCH360_LAYOUT=OFF` keeps xsdk's plain order; the link map is
+`cuphead360.map` in the build folder. `python tools\build_console.py --stage xsdk --test64` on that C makes
 `cuphead360_test.xex` and `GameData\PLAYER_TEST.DAT`, which go beside the
 play build. The test build checks .NET's 64-bit number code and probes the
 library code start-up uses, writes every result to `cuphead360_test.txt`,
