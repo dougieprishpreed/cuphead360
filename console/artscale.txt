@@ -18,10 +18,17 @@
 # coming and going (a third to a half of the 2-s sets hold each) and read again, the hold ending with a quarter of the
 # first seconds' pages still out (memory). His first phase's atlas (him, his intro and attacks) at 65%: 53 MB of it.
 # A line for one atlas overrides its group's (the longest name that matches).
+# The forty-eighth run (65%): his first phase and the start of the second still slow, 88 frames over 50 ms a minute, eight
+# in a row as the fight opened. tools/readahead_sim.py (the hitches' clusters: work/t58/bursts.py) with the first phase's
+# atlas at 55%: frames over 8 ms late at 170 / 190 / 210 MB of room 126 / 81 / 49 -> 53 / 30 / 18 (at 60%: 92 / 48 / 27).
 oldman 75
-oldman_phase1 65
-# Djimmi the Great, every phase: 116-139 / 128-156 (its background ~95 MB).
+oldman_phase1 55
+# Djimmi the Great, every phase: 116-139 / 128-156 (its background ~95 MB). The forty-eighth run (his star field drawn as
+# one rectangle): 93% of frames at 60, but 86 frames over 50 ms a minute, his pages and his background's read again
+# (the simulation, the warm start on: 113 / 54 / 22 at 170 / 190 / 210 MB). The background at 60%: 20 / 13 / 11 (the boss's
+# own art at 65% as well gained nothing more).
 flyinggenielevel 75
+flyinggenielevel_bg 60
 # Grim Matchstick: 85-118 / 93-124 (background ~55, dragon ~45).
 # His third phase (the three heads: reached since 220d26b; the forty-sixth run 66-90% of frames at 60 there, 89-99%
 # before) draws 125 / 135 even at 75%: the background 56 (the spire's 360 frames, dark at night, and the sky), the
@@ -56,9 +63,20 @@ platformingharborlevel 75
 # (an ingredient's attack atlas ~56-83 of it), second 98 / 129 (the first phase's end 58, him 51), the move into the
 # third 38 / 131 (phase2_death alone 114), fourth 82 / 94. At 75%, and his second phase and that move at 70%: about
 # 61, 66, 69 and 56 at 90%.
+# The forty-eighth run at those sizes: 69 frames over 50 ms a minute, in bursts as each ingredient's attack first comes
+# (the simulation's clusters: the lime's two atlases 45 MB, the dough's 39, the sugar's 14, the second phase's death 27,
+# the first phase's end 21, each read as it is first drawn). Those attacks at 65%, the death and the end at 60%: 177 /
+# 131 / 80 -> 125 / 72 / 49 frames over 8 ms late at 170 / 190 / 210 MB (the attacks at 70%: 139 / 90 / 54).
 saltbaker 75
-saltbaker_phase1_end 70
+saltbaker_phase1_end 60
 saltbaker_phase2 70
+saltbaker_phase2_death 60
+saltbaker_phase1_lime 65
+saltbaker_phase1_limesmall 65
+saltbaker_phase1_dough 65
+saltbaker_phase1_doughsmall 65
+saltbaker_phase1_sugar 65
+saltbaker_phase1_strawberries 65
 # Rumor Honeybottoms, first phase (the forty-sixth run: 81-91% of frames at 60 there, 94-99% after, at full size; its
 # first phase read pages 4 ms a frame): 86 / 93, the level's atlas 73 of it.
 beelevel 85

@@ -200,6 +200,17 @@ void ch360_plat_draw(const ch360_frame* f) {
         return;
     }
     if (f->loading) ++loading_frames;
+    {   /* CH360_TRACE_LOADING=1: each change of the loading screen's kind (none, hourglass, black, fading, iris) */
+        static int trace_loading = -1;
+        static unsigned last_kind = 99;
+        unsigned kind = f->loading ? (f->loading >> 28) & 3 : 4;
+        if (trace_loading < 0) trace_loading = getenv("CH360_TRACE_LOADING") != NULL;
+        if (trace_loading && kind != last_kind) {
+            static const char* names[5] = { "the hourglass", "black", "the hourglass fading", "the iris all but closed", "none" };
+            printf("[host] loading screen at frame %ld: %s (%u items)\n", frame_no, names[kind], f->item_count);
+            last_kind = kind;
+        }
+    }
     if (drawn_trace) {
         fprintf(drawn_trace, "F %ld %d", frame_no, f->loading ? 1 : 0);
         for (i = 0; i < f->item_count; i++) {

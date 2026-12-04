@@ -672,10 +672,15 @@ namespace Cuphead360.Player
         ///     load starts on it: SceneLoader.load_cr's GC.Collect and the unloads come on the hourglass's first
         ///     frame of fading in, and those 1-3 s hold-ups showed a still screen (the forty-seventh run);
         ///   2 the hourglass fading in or out: drawn, not kept (the host draws the hourglass's kept frames through
-        ///     a hold-up, the black ones if it has none).
+        ///     a hold-up, the black ones if it has none);
+        ///   3 the iris all but closed (Iris_In's last three of 16 frames: a hole of under 3% of the screen): drawn,
+        ///     not kept, the black ones drawn through a hold-up. SceneLoader.irisIn_cr waits 0.6 s of the iris's
+        ///     0.67, and load_cr's GC.Collect and the old scene's unload come on that frame: 1.5-1.8 s of a still
+        ///     screen at the start of every load (the forty-eighth run).
         /// </summary>
-        public const uint KindHourglass = 0, KindBlack = 1, KindFading = 2;
+        public const uint KindHourglass = 0, KindBlack = 1, KindFading = 2, KindIris = 3;
         const uint BlackCycle = 2048;
+        const float IrisClosed = 13f / 16f;
         static uint LoadingScreen()
         {
             if (!loaderLooked)
@@ -697,17 +702,24 @@ namespace Cuphead360.Player
             var fader = loaderFader.GetValue(inst) as UnityEngine.UI.Graphic;
             if (fader == null || fader.color.a < 0.99f) return 0;
             // The iris (Iris_In closing over the scene, Iris_Out opening on the next) keeps the fader opaque: only its
-            // Black state is a black screen.
+            // Black state is a black screen, and the iris all but closed is held up as one (KindIris).
+            long ms = System.Diagnostics.Stopwatch.GetTimestamp() * 1000 / System.Diagnostics.Stopwatch.Frequency;
             var faderAnimator = fader.GetComponent<Animator>();
-            if (faderAnimator != null && faderAnimator.isActiveAndEnabled
-                && (!faderAnimator.GetCurrentAnimatorStateInfo(0).IsName("Black") || faderAnimator.IsInTransition(0))) return 0;
+            if (faderAnimator != null && faderAnimator.isActiveAndEnabled)
+            {
+                var faderState = faderAnimator.GetCurrentAnimatorStateInfo(0);
+                bool inTransition = faderAnimator.IsInTransition(0);
+                if (!faderState.IsName("Black") || inTransition)
+                {
+                    if (!inTransition && faderState.IsName("Iris_In") && faderState.normalizedTime >= IrisClosed)
+                        return 0x80000000u | KindIris << 28 | BlackCycle << 16 | (uint)(ms % BlackCycle);
+                    return 0;
+                }
+            }
             bool iconShown = icon != null && icon.isActiveAndEnabled;
             float iconAlpha = iconShown ? icon.color.a : 0f;
             if (iconAlpha <= 0.02f)
-            {
-                long ms = System.Diagnostics.Stopwatch.GetTimestamp() * 1000 / System.Diagnostics.Stopwatch.Frequency;
                 return 0x80000000u | KindBlack << 28 | BlackCycle << 16 | (uint)(ms % BlackCycle);
-            }
             uint kind = iconAlpha < 0.99f ? KindFading : KindHourglass;
             uint state = 0x80000000u | kind << 28;
             var animator = icon.GetComponent<Animator>();

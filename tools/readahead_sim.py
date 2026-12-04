@@ -18,6 +18,9 @@ Models console/xsdk/main.cpp's Renderer as of 068021a:
   - the scene's first seconds: at the load's last stage (S x 0) the pages the level drew in its first 120 play frames are
     read under the hold, as learn_begin/first do (the level's own trace stands in for its learned list);
   - a frame waits for every page it draws that isn't loaded; frames marked loading wait without counting.
+  - each level begins with nothing loaded. On the console the scene before's pages fill the memory, and every rule takes
+    room from them first (scene_read_ahead makes them old as the load's read-ahead begins); the warm start too since the
+    forty-eighth run, which showed it reading nothing while it was allowed free room only (release_for_warm).
 Counts per level and policy: frames that waited (hitches), the wait in all, pages read on demand / ahead / again.
 
 Policies (the read-ahead's room and the on-demand victims); p5 and p6 are what the console does since 2026-12-02, the
@@ -35,6 +38,8 @@ drive's time; next use from this play's history went stale):
        to give way until drawn (the latest expected first); with p6's credit
   p6   p0 with a reload's credit only for a page drawn before it was let go
   p7   p5 with the rest of the learned atlases' pages after the list
+  p8   p5, and the read-ahead never makes room from the player's art (the player, chalice and weapon atlases)
+  p9   p6 with p8's rule (no warm start)
   oracle  eviction by each page's real next use (the trace's future): a bound, not a policy
 """
 import argparse, collections, os, re, sys
@@ -112,6 +117,14 @@ class Sim:
         return NEVER - (self.frame - p.last)       # never seen again: the oldest furthest
 
     # ---------------------------------------------------------------- room
+    def player_art(self, i):
+        c = getattr(self, 'pa_cache', None)
+        if c is None:
+            c = self.pa_cache = {}
+        if i not in c:
+            c[i] = re.match(SCHEDULE_SKIP, getattr(self, 'keyname', {}).get(i, '')) is not None
+        return c[i]
+
     def victims(self, ahead, asked=None):
         """Loaded pages that may go, best first."""
         out = []
@@ -149,8 +162,10 @@ class Sim:
                 out.append((2, p.last + self.credit(p), i))
                 self.vcat[i] = 'drawn' if p.drawn else 'recent'
                 continue
-            if self.policy in ('p0', 'p1', 'p5', 'p6', 'p7'):
+            if self.policy in ('p0', 'p1', 'p5', 'p6', 'p7', 'p8', 'p9'):
                 if ahead and self.frame - (p.last + self.credit(p)) <= self.age:
+                    continue
+                if ahead and self.policy in ('p8', 'p9') and self.player_art(i):
                     continue
                 out.append((p.last + self.credit(p), i))
             else:
@@ -198,7 +213,7 @@ class Sim:
         if p.loaded_once:
             self.st['read again'] += 1
             p.reloads += 1
-        if self.policy not in ('p5', 'p6', 'p7'):
+        if self.policy not in ('p5', 'p6', 'p7', 'p8', 'p9'):
             p.loaded_once = True                # p5: a reload earns credit only if the page was drawn before
         if kind == 'drawn':
             self.st['on demand'] += 1
@@ -396,7 +411,7 @@ class Sim:
                                        and any(k.startswith(a) for a in atl))
                         last = self.learned[-1][0] if self.learned else 0
                         self.warm_list = list(self.learned) + [(last + 1 + n, i) for n, (k, i) in enumerate(extra)]
-                    if self.policy in ('p5', 'p7'):
+                    if self.policy in ('p5', 'p7', 'p8'):
                         # the warm start: the level's own learned pages, in order, decoded into free room under the hold
                         # (the hold waits for them; nothing is let go for them)
                         free = self.room - (self.a.reserve << 20)

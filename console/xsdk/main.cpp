@@ -559,11 +559,12 @@ struct Tex {
     bool evicted_drawn;      // let go after being drawn (evicted and drawn_since_load when let go)
     bool warm;               // read by the warm start (Renderer::warm) and not drawn yet: the first to give way
     unsigned warm_rank;      // its place in the scene's learned list (the later, the sooner it gives way)
+    unsigned warm_gen;       // the scene whose warm start asked for it (Renderer::warm_gen_): its room never comes from these
     Tex() : image(VK_NULL_HANDLE), mem(VK_NULL_HANDLE), view(VK_NULL_HANDLE), set(VK_NULL_HANDLE), w(0), h(0),
             format(VK_FORMAT_UNDEFINED), bytes(0), last_used(0), retry_at(0), failed(false), pinned(false), loading(false), prefetching(false),
             pre_wanted(false), unused_pre(false), soft_wanted(false), evicted(false), reloads(0), stored(NULL), stored_n(0), stored_used(0),
             scene_kept(false), waited_frame(0), first_wanted(false), without_logged(false), drawn_since_load(false),
-            evicted_drawn(false), warm(false), warm_rank(0) {}
+            evicted_drawn(false), warm(false), warm_rank(0), warm_gen(0) {}
 };
 static unsigned long long give_way(const Tex& t, unsigned when);
 
@@ -672,14 +673,17 @@ private:
     unsigned first_until_, first_asked_, first_read_, first_room_pages_;
     size_t first_bytes_;
     bool first_open_;
-    // The warm start (Renderer::warm): the scene's learned pages, in their order, read under the loading screen into free
-    // room; their places in the list; the counts its report gives.
+    // The warm start (Renderer::warm): the scene's learned pages, in their order, read under the loading screen into the
+    // room the scene before's pages leave; their places in the list; the scene's number (Tex::warm_gen); the counts its
+    // report gives; closed once reported (asks after it in the same scene are not taken).
     std::deque<std::pair<int, unsigned> > warm_backlog_;
-    unsigned warm_rank_next_, warm_asked_, warm_read_;
+    unsigned warm_rank_next_, warm_asked_, warm_read_, warm_gen_, warm_room_pages_;
+    unsigned scene_begin_frame_;   // the frame the last scene's read-ahead began (scene_read_ahead): older is the scene before's
     size_t warm_bytes_;
-    bool warm_open_;
+    bool warm_open_, warm_closed_;
     void warm_report(const char* why);
     size_t release_for_first(size_t want);
+    size_t release_for_warm(size_t want);
     // Items drawn without their texture (not loaded when the frame drew: retried later, failed, or no room for its
     // load), since the last HOST line; each texture named once in the log.
     unsigned without_items_, without_named_;
@@ -1883,9 +1887,11 @@ void Renderer::start_loader() {
     first_until_ = first_asked_ = first_read_ = first_room_pages_ = 0;
     first_bytes_ = 0;
     first_open_ = false;
-    warm_rank_next_ = warm_asked_ = warm_read_ = 0;
+    warm_rank_next_ = warm_asked_ = warm_read_ = warm_room_pages_ = 0;
+    warm_gen_ = 1;
+    scene_begin_frame_ = 0;
     warm_bytes_ = 0;
-    warm_open_ = false;
+    warm_open_ = warm_closed_ = false;
     without_items_ = without_named_ = 0;
     if (ch360_ctex_pack < 0) return;
     g_arena = (unsigned char*)malloc(LOAD_ARENA);
@@ -2103,36 +2109,75 @@ void Renderer::first(int id) {
 }
 
 // The warm start: a page of the scene's learned list (its own art, in the order its plays first drew it: ch360_imports.c
-// learn_begin, for the levels GameData/readahead.txt names), read under the loading screen into free room only, the
-// level's hold waiting for it (pending). Not drawn yet, it gives way before any other page, the latest in the list first
-// (give_way). The read-ahead's asks come a median 0-4 frames before their page is first drawn, too late for a 60-250 ms
-// read; tools/readahead_sim.py over 51 levels' traces with the console's learned lists: 1,253 frames over 8 ms late at
-// 190 MB of room -> 959 (p5; the levels it didn't help everywhere left out). -1: a new scene.
+// learn_begin, for the levels GameData/readahead.txt names), read under the loading screen, the level's hold waiting for
+// it (pending). Its room comes only from the scene before's pages (release_for_warm), WARM_RESERVE left free. Not drawn
+// yet, it gives way before any other page, the latest in the list first (give_way). The read-ahead's asks come a median
+// 0-4 frames before their page is first drawn, too late for a 60-250 ms read; tools/readahead_sim.py over 51 levels'
+// traces with the console's learned lists: 1,253 frames over 8 ms late at 190 MB of room -> 959 (p5; the levels it
+// didn't help everywhere left out). The forty-eighth run read nothing: it took free room only, and the scene before's
+// pages always filled the console's memory (25-30 MB free, the floor 24); the simulation had begun each level empty.
+// -1: a new scene. The asks come in one go (learn_begin); the next frame's feed takes them.
 const size_t WARM_RESERVE = 16u << 20;
 void Renderer::warm(int id) {
     if (id < 0) {
         if (warm_open_) warm_report("a new scene");
         warm_backlog_.clear();
-        warm_rank_next_ = warm_asked_ = warm_read_ = 0;
+        warm_rank_next_ = warm_asked_ = warm_read_ = warm_room_pages_ = 0;
         warm_bytes_ = 0;
-        warm_open_ = false;
+        warm_open_ = warm_closed_ = false;
+        ++warm_gen_;
         return;
     }
     Tex* t = tex(id);
-    if (!t || t->key.empty() || t->failed) return;
+    if (!t || t->key.empty() || t->failed || warm_closed_) return;
+    t->warm_gen = warm_gen_;   // this scene's: no room is made from it for another of its pages
     unsigned rank = warm_rank_next_++;
     ++warm_asked_;
     warm_open_ = true;
     if (t->image || t->loading) return;
     warm_backlog_.push_back(std::make_pair(id, rank));
-    if (!hold_feed_) feed_prefetch();
 }
 
 void Renderer::warm_report(const char* why) {
     if (!warm_open_) return;
     warm_open_ = false;
-    logf("HOST warm start: %u of the scene's %u learned pages read (%u MB), %u left (%s)", warm_read_, warm_asked_,
-         (unsigned)(warm_bytes_ >> 20), (unsigned)warm_backlog_.size(), why);
+    warm_closed_ = true;
+    logf("HOST warm start: %u of the scene's %u learned pages read (%u MB), %u left (%s); room made from %u of the scene "
+         "before's pages", warm_read_, warm_asked_, (unsigned)(warm_bytes_ >> 20), (unsigned)warm_backlog_.size(), why,
+         warm_room_pages_);
+}
+
+// The player's art (the player, chalice and weapon atlases): drawn again in the next level by the same player.
+static bool player_art(const std::string& key) {
+    return key.find("bundles_atlas_player") != std::string::npos || key.find("bundles_atlas_chalice") != std::string::npos
+        || key.find("bundles_atlas_weapon") != std::string::npos;
+}
+
+// Room for the warm start: the scene before's pages only, those this scene hasn't asked for or drawn: scene_read_ahead
+// made every page the last frames didn't draw old as the load's read-ahead began, and the new scene's asks made its own
+// recent again (however long the hold, a page used since that frame is never taken), the oldest first. Never this
+// scene's warm or first seconds' pages, nor the player's art.
+size_t Renderer::release_for_warm(size_t want) {
+    std::vector<std::pair<unsigned long long, size_t> > order;
+    for (size_t i = 0; i < textures_.size(); ++i) {
+        const Tex& t = textures_[i];
+        unsigned credit = (t.reloads < RELOAD_CAP ? t.reloads : RELOAD_CAP) * RELOAD_CREDIT;
+        if (t.image && !t.key.empty() && !t.pinned && t.warm_gen != warm_gen_ && t.last_used + AHEAD_AGE + credit < scene_begin_frame_
+            && !(t.first_wanted && frame_no_ <= first_until_) && !player_art(t.key))
+            order.push_back(std::make_pair(give_way(t, t.last_used + credit), i));
+    }
+    std::sort(order.begin(), order.end());
+    size_t freed = 0;
+    for (size_t k = 0; k < order.size() && freed < want; ++k) {
+        Tex& t = textures_[order[k].second];
+        freed += t.bytes;
+        t.evicted_drawn = t.drawn_since_load;
+        destroy(t, true);
+        t.evicted = true;
+        ++evictions;
+        ++warm_room_pages_;
+    }
+    return freed;
 }
 
 // Room for a first seconds' page: textures the last frames didn't draw that aren't among them, least recently drawn
@@ -2202,6 +2247,7 @@ void Renderer::fill(int id) {
 
 void Renderer::scene_read_ahead(bool begin) {
     if (begin) {
+        scene_begin_frame_ = frame_no_;
         // the scene before's pages are no longer kept for it (least recently used go first as the new one fills)
         for (size_t i = 0; i < textures_.size(); ++i) textures_[i].scene_kept = false;
         fill_asked_ = fill_kept_ = fill_dropped_ = 0;
@@ -2290,7 +2336,7 @@ void Renderer::feed_prefetch() {
         pre_backlog_.pop_front();
     }
     // The warm start, behind every other ask: only under the loading screen (it stops when the scene begins to play),
-    // only into free room (nothing is let go for it), WARM_RESERVE left free.
+    // its room from the scene before's pages only (release_for_warm), WARM_RESERVE left free.
     if (!warm_backlog_.empty()) {
         if (!(g_log_loading || hold_feed_)) {
             warm_report("the scene began");
@@ -2304,7 +2350,9 @@ void Renderer::feed_prefetch() {
                 continue;
             }
             if (pre_bytes_ > (8u << 20)) goto fill;
-            if (texture_bytes_ + load_bytes_ + PAGE_MAX + WARM_RESERVE > TEXTURE_BUDGET) {
+            size_t want = texture_bytes_ + load_bytes_ + PAGE_MAX + WARM_RESERVE;
+            if (want > TEXTURE_BUDGET && (release_for_warm(want - TEXTURE_BUDGET),
+                                          texture_bytes_ + load_bytes_ + PAGE_MAX + WARM_RESERVE > TEXTURE_BUDGET)) {
                 warm_report("no more room");
                 warm_backlog_.clear();
                 break;
@@ -2312,6 +2360,10 @@ void Renderer::feed_prefetch() {
             unsigned need_mb = MEMORY_FLOOR_MB + (unsigned)(load_bytes_ >> 20) + (unsigned)((PAGE_MAX + WARM_RESERVE) >> 20);
             if (free_mb < need_mb) {
                 memory_mb(&free_mb, &total_mb);
+                if (free_mb < need_mb) {
+                    release_for_warm((size_t)(need_mb - free_mb) << 20);
+                    memory_mb(&free_mb, &total_mb);
+                }
                 if (free_mb < need_mb) {
                     warm_report("no more room");
                     warm_backlog_.clear();
@@ -3182,7 +3234,11 @@ struct Recorded {
 // GC.Collect and unloads come on the hourglass's first frame of fading in), one set forgot the other each time, and
 // those 1-3 s hold-ups showed a still screen (the forty-seventh run), as did the results screen's and King Dice's
 // rooms' loads, black throughout.
-const unsigned KIND_HOURGLASS = 0, KIND_BLACK = 1, KIND_FADING = 2, SETS = 6;
+// The iris all but closed (KIND_IRIS: SceneLoader's Iris_In in its last three frames, a hole of under 3% of the screen)
+// is shown, never kept, and a hold-up on it draws the black screen's frames: load_cr's collection and the old scene's
+// unload come on that frame (irisIn_cr waits 0.6 s of the iris's 0.67), and it held still for 1.5-1.8 s at the start of
+// every load (the forty-eighth run).
+const unsigned KIND_HOURGLASS = 0, KIND_BLACK = 1, KIND_FADING = 2, KIND_IRIS = 3, SETS = 6;
 struct RecSet {
     bool used;
     unsigned kind, period, shape;
@@ -3258,11 +3314,13 @@ void record_loading(const ch360_frame* f) {
     }
     unsigned kind = (f->loading >> 28) & 3, period = (f->loading >> 16) & 0xFFF;
     bool big = f->item_count > RECORD_ITEMS || f->vertex_count > RECORD_VERTICES;
-    if (kind == KIND_FADING || big) {
+    if (kind == KIND_FADING || kind == KIND_IRIS || big) {
         if (ahead) return;
-        // Shown, not kept: the hourglass fading in or out, or the screen with a scene still drawing behind its fader.
-        // A hold-up then draws the kept frames of its kind (the hourglass's for a fading one, else the black ones).
-        RecSet* s = kind == KIND_FADING ? find_set(KIND_HOURGLASS, period, 0, true, false) : find_set(kind, period, 0, true, false);
+        // Shown, not kept: the hourglass fading in or out, the iris closing, or the screen with a scene still drawing
+        // behind its fader. A hold-up then draws the kept frames of its kind (the hourglass's for a fading one, else the
+        // black ones).
+        RecSet* s = kind == KIND_FADING ? find_set(KIND_HOURGLASS, period, 0, true, false)
+                                        : find_set(kind == KIND_IRIS ? KIND_BLACK : kind, period, 0, true, false);
         if (!s) s = find_set(KIND_BLACK, period, 0, true, false);
         if (!s)
             for (unsigned i = 0; i < SETS; ++i)

@@ -1,5 +1,6 @@
-# The warm start: the levels whose learned list's own art (not the player's) is read under the loading screen into free
-# room before they play (console/ch360_imports.c warm_scene, console/xsdk/main.cpp Renderer::warm). Chosen by
+# The warm start: the levels whose learned list's own art (not the player's) is read under the loading screen, its room
+# from the scene before's pages, before they play (console/ch360_imports.c warm_scene, console/xsdk/main.cpp
+# Renderer::warm). Chosen by
 # tools/readahead_sim.py: each level's traced play (work/leveltex) replayed through the console's texture memory at 170, 190
 # and 210 MB of room, with the console's learned lists; a level is named only if no room size had more frames over
 # 8 ms late than without (nor 2% more waiting). The numbers: frames over 8 ms late, today's rules -> the warm start.

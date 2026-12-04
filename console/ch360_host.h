@@ -114,7 +114,8 @@ typedef struct ch360_frame {
     double build_ms; /* the glue's time writing it */
     unsigned loading; /* the game's loading screen (the host may draw it again while the game is held up): 0 if not, else
                          0x80000000 | its kind << 28 (0 the hourglass, 1 black with the film grain, 2 the hourglass
-                         fading: shown, not kept) | its cycle in ms << 16 (12 bits) | where it is in its cycle, ms;
+                         fading: shown, not kept, 3 the iris all but closed: shown, not kept, held up as black) | its
+                         cycle in ms << 16 (12 bits) | where it is in its cycle, ms;
                          0x40000000: recorded ahead, not shown (ConsoleHost.LoadingScreen) */
 } ch360_frame;
 
@@ -150,7 +151,8 @@ void ch360_plat_texture_prefetch(int id, int wanted);
  * the last one's no longer kept as such. */
 void ch360_plat_texture_first(int id);
 /* Texture id is in the scene's learned list (its own art, in the order its plays first drew it): read under the loading
- * screen into free room only, after every other ask; not drawn yet, the first to give way. -1: a new scene. */
+ * screen after every other ask, its room only from the scene before's pages; not drawn yet, the first to give way.
+ * -1: a new scene. */
 void ch360_plat_texture_warm(int id);
 /* Textures being read or waiting to be (the loader's jobs and the read-ahead asked for): the boot's hold. */
 int ch360_plat_textures_pending(void);

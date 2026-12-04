@@ -1247,8 +1247,8 @@ static void learn_add(unsigned frame, const char* key, int id) {
 }
 
 /* ---- the warm start (GameData/readahead.txt) ----
- * "warm <scene>" lines name the scenes whose learned list's own art is read under the loading screen into free room
- * (ch360_plat_texture_warm), in the list's order; the player's art (the player, chalice and weapon atlases: whose pages
+ * "warm <scene>" lines name the scenes whose learned list's own art is read under the loading screen, in the list's
+ * order, into the room the scene before's pages leave (ch360_plat_texture_warm); the player's art (the player, chalice and weapon atlases: whose pages
  * depend on who plays and what they carry) is left to the read-ahead. A readahead.txt next to default.xex adds lines
  * ("warm <scene>", or "nowarm <scene>" to leave one out). tools/stage_console.py stages console/readahead.txt. */
 #define WARM_SCENES 128
@@ -1335,7 +1335,7 @@ static void learn_begin(const char* scene) {
         for (k = 0; k < learned_loaded; k++)
             if (learned[k].frame < LEARN_FIRST_FRAMES && learned[k].id >= 0) ch360_plat_texture_first(learned[k].id);
     }
-    if (warm_scene(scene)) {   /* the level's own art, in the list's order, into free room under the loading screen */
+    if (warm_scene(scene)) {   /* the level's own art, in the list's order, under the loading screen */
         unsigned k;
         for (k = 0; k < learned_loaded; k++)
             if (learned[k].id >= 0 && !learn_player_art(learned[k].key)) ch360_plat_texture_warm(learned[k].id);
