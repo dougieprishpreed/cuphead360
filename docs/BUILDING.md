@@ -8,8 +8,8 @@ for you) know it worked before going on.
 
 The folder holds two things: `default.xex`, the console program you build
 here (steps 1 to 4, 6 and 7), and the game's data converted for the
-console. **360convert.exe** makes the data for you (step 5): run it, pick
-your `Cuphead.exe`, and it fills a `cuphead360` folder. Step 8 adds your
+console. **360convert** makes the data for you (step 5): run its
+`360convert.cmd`, pick your `Cuphead.exe`, and it fills a `cuphead360` folder. Step 8 adds your
 build to that folder.
 
 The first build takes about three to four hours, most of it waiting:
@@ -141,10 +141,11 @@ that log with the same build's run on the PC.
 
 ## 5. Convert the game's data
 
-**With 360convert.exe** (the easy way): put `360convert.exe` in the folder
-where you want the `cuphead360` folder (not inside the game's folder) and
-start it. It uses the `cuphead360` folder there, or makes it, asks for your
-`Cuphead.exe` in a file dialog, and converts and stages the game's data in
+**With 360convert** (the easy way): put the `360convert` folder where you
+want the `cuphead360` folder (not inside the game's folder) and run its
+`360convert.cmd` (double-click it, or drop `Cuphead.exe` on it). It uses
+the `cuphead360` folder there, or makes it, asks for your `Cuphead.exe` in
+a file dialog, and converts and stages the game's data in
 `cuphead360\GameData`: the texture and sound packs, the converted objects,
 the read-ahead lists and the fonts. It needs about 36 GB free for its
 working files (`cuphead360_work` beside `cuphead360`, or the fixed drive
@@ -152,17 +153,23 @@ with the most room; deleted at the end) and about 5 GB for the folder, and
 takes an hour or two. If it stops, start it again in the same folder: it
 goes on from the last step it finished. Its window says what it is doing,
 and `cuphead360_convert.log` beside the folder keeps it all.
-`360convert.exe --game "C:\Program Files (x86)\Steam\steamapps\common\Cuphead"` skips the dialog,
+`360convert.cmd --game "C:\Program Files (x86)\Steam\steamapps\common\Cuphead"` skips the dialog,
 `--workers N` sets how many texture processes run, `--work <folder>` puts
 the working files elsewhere, `--selftest` checks its libraries load (with
 `--game`, by converting one of the game's sounds too) and
-`--licenses` prints the licenses of what is inside it.
+`--licenses` prints the licenses of what is inside it (`--no-pause`
+closes the window at the end).
 
-360convert.exe is these tools in one program, built with
-`python tools\build_convert360.py` (PyInstaller: `python -m pip install
-pyinstaller`; it writes `dist\360convert.exe` and runs its `--selftest`).
-From source it is `python tools\convert360.py`, with the packages from
-step 1.
+The `360convert` folder holds no program of ours: `360convert.cmd` runs
+these tools' sources on the official Python from python.org (its `python`
+folder: python.org's embeddable layout, signed by the Python Software
+Foundation, with the packages from step 1 in `python\site-packages`).
+Antivirus engines and browsers flag new unsigned programs, as they did the
+PyInstaller-built `360convert.exe` it replaces. `py -3.13
+tools\build_convert360.py` makes it from the Python of step 1, in
+`dist\360convert` and `dist\360convert.zip`, and checks its Python sees
+only the folder and runs `--selftest` through it. From source it is
+`python tools\convert360.py`, with the packages from step 1.
 
 **With the tools, one by one** (the way to convert again after changing
 them): these read `game\` and write `work\GameData`. Run them one at a
@@ -291,7 +298,7 @@ exist.
 
 ## 8. Put it on the USB drive
 
-**If 360convert.exe made the data**, add your build to its folder (here
+**If 360convert made the data**, add your build to its folder (here
 `D:\cuphead360`):
 
 ```

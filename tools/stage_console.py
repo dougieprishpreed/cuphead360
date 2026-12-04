@@ -5,7 +5,7 @@
                      [--workers 2] [--packs <folder>] [--no-xex | --build-only]
 
 --build-only copies only your build into <folder>: default.xex, GameData/PLAYER.DAT and licenses/ (and makes save/),
-for a folder whose game data 360convert.exe (tools/convert360.py) made. --no-xex stages the data without them.
+for a folder whose game data 360convert (tools/convert360.py) made. --no-xex stages the data without them.
 
 Writes <folder>/default.xex, <folder>/GameData/PLAYER.DAT (the module's data
 segments, read at start: from the same build as the XEX), <folder>/GameData/{objects,fonts}, the packs
@@ -42,7 +42,7 @@ import sys
 
 import bundle_names
 
-# CUPHEAD360_ROOT: where console/artscale.txt and console/learned are (360convert.exe sets it to its own files).
+# CUPHEAD360_ROOT: where console/artscale.txt and console/learned are (360convert sets it to its own files).
 ROOT = os.environ.get("CUPHEAD360_ROOT") or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PACKS = os.path.join(ROOT, "work", "console", "packs")   # --packs sets another
 PACK_CHUNK = 256 * 1024     # console/ch360_pack.c, PACK_CHUNK
@@ -310,9 +310,9 @@ def main(argv=None):
     ap.add_argument("--xex", default=os.path.join(ROOT, "work", "console", "xsdk", "default.xex"))
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--workers", type=int, default=2, help="processes compressing textures (below-normal priority)")
-    ap.add_argument("--no-xex", action="store_true", help="the data only (a PC check of the packs; 360convert.exe)")
+    ap.add_argument("--no-xex", action="store_true", help="the data only (a PC check of the packs; 360convert)")
     ap.add_argument("--build-only", action="store_true",
-                    help="only the build: default.xex, GameData/PLAYER.DAT and licenses/ (the data is 360convert.exe's)")
+                    help="only the build: default.xex, GameData/PLAYER.DAT and licenses/ (the data is 360convert's)")
     ap.add_argument("--packs", help="where the packs are built (default work/console/packs)")
     a = ap.parse_args(argv)
     global PACKS

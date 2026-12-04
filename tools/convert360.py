@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """360convert: turns your own copy of Cuphead (Steam) into the game data Cuphead360's Xbox 360 build reads.
 
-    360convert.exe                      (or: python tools/convert360.py)
-    360convert.exe --game "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Cuphead" [--workers N] [--work <folder>] [--keep-work]
+    360convert.cmd [Cuphead.exe or the Cuphead folder]          (or: python tools/convert360.py)
+    360convert.cmd --game "C:\\Program Files (x86)\\Steam\\steamapps\\common\\Cuphead" [--workers N] [--work <folder>] [--keep-work] [--no-pause]
 
-It uses (or makes) the folder "cuphead360" in the current folder, asks for your Cuphead.exe in a file dialog (or takes
---game), converts the game's objects, textures and sounds and stages them in cuphead360\\GameData: the texture and
+360convert.cmd runs this in its own folder (the 360convert folder that tools/build_convert360.py makes: the official
+Python from python.org with the tools' sources). It uses (or makes) the folder "cuphead360" in the current folder, asks
+for your Cuphead.exe in a file dialog (or takes it on the command line, or dropped on 360convert.cmd), converts the game's objects, textures and sounds and stages them in cuphead360\\GameData: the texture and
 sound packs, the converted objects, the read-ahead lists and the fonts. Your own build of default.xex goes beside them
 (docs/BUILDING.md: tools/stage_console.py --build-only copies default.xex, GameData/PLAYER.DAT and licenses/).
 
@@ -33,9 +34,7 @@ TESTED = "Cuphead 1.3.4 (build 9318602) on Steam, with or without The Delicious 
 
 
 def here():
-    """Where the tools and their files are: the exe's unpacked bundle, or the repository."""
-    if getattr(sys, "frozen", False):
-        return sys._MEIPASS  # noqa: SLF001 - PyInstaller's unpacked bundle
+    """Where the tools and their files are: the 360convert folder's app (tools/, console/), or the repository."""
     return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
@@ -111,19 +110,36 @@ def choose_work(out_dir, wanted):
     return beside
 
 
+class OPENFILENAMEW(ctypes.Structure):
+    _fields_ = [("lStructSize", ctypes.c_uint32), ("hwndOwner", ctypes.c_void_p), ("hInstance", ctypes.c_void_p),
+                ("lpstrFilter", ctypes.c_wchar_p), ("lpstrCustomFilter", ctypes.c_wchar_p),
+                ("nMaxCustFilter", ctypes.c_uint32), ("nFilterIndex", ctypes.c_uint32),
+                ("lpstrFile", ctypes.c_wchar_p), ("nMaxFile", ctypes.c_uint32),
+                ("lpstrFileTitle", ctypes.c_wchar_p), ("nMaxFileTitle", ctypes.c_uint32),
+                ("lpstrInitialDir", ctypes.c_wchar_p), ("lpstrTitle", ctypes.c_wchar_p),
+                ("Flags", ctypes.c_uint32), ("nFileOffset", ctypes.c_uint16), ("nFileExtension", ctypes.c_uint16),
+                ("lpstrDefExt", ctypes.c_wchar_p), ("lCustData", ctypes.c_void_p), ("lpfnHook", ctypes.c_void_p),
+                ("lpTemplateName", ctypes.c_wchar_p), ("pvReserved", ctypes.c_void_p),
+                ("dwReserved", ctypes.c_uint32), ("FlagsEx", ctypes.c_uint32)]
+
+
 def ask_game():
-    """Cuphead.exe, chosen in a file dialog; its folder."""
-    import tkinter
-    from tkinter import filedialog
-    root = tkinter.Tk()
-    root.withdraw()
-    root.attributes("-topmost", True)
-    path = filedialog.askopenfilename(
-        title="Choose Cuphead.exe in your Cuphead folder (Steam: steamapps\\common\\Cuphead)",
-        filetypes=[("Cuphead", "Cuphead.exe"), ("Programs", "*.exe"), ("All files", "*.*")])
-    root.destroy()
-    if not path:
+    """Cuphead.exe, chosen in Windows' own file dialog (comdlg32: no Tk to carry); its folder."""
+    buf = ctypes.create_unicode_buffer(1024)
+    ofn = OPENFILENAMEW()
+    ofn.lStructSize = ctypes.sizeof(OPENFILENAMEW)
+    ofn.lpstrFilter = "Cuphead (Cuphead.exe)\0Cuphead.exe\0Programs\0*.exe\0All files\0*.*\0\0"
+    ofn.nFilterIndex = 1
+    ofn.lpstrFile = ctypes.cast(buf, ctypes.c_wchar_p)
+    ofn.nMaxFile = len(buf)
+    steam = r"C:\Program Files (x86)\Steam\steamapps\common\Cuphead"
+    if os.path.isdir(steam):
+        ofn.lpstrInitialDir = steam
+    ofn.lpstrTitle = "Choose Cuphead.exe in your Cuphead folder (Steam: steamapps\\common\\Cuphead)"
+    ofn.Flags = 0x00001000 | 0x00000800 | 0x00080000 | 0x00000008   # file and path must exist, explorer, keep cwd
+    if not ctypes.windll.comdlg32.GetOpenFileNameW(ctypes.byref(ofn)):
         return None
+    path = buf.value
     return path if os.path.isdir(path) else os.path.dirname(path)
 
 
@@ -187,7 +203,7 @@ def selftest(game=None):
     """Loads what the conversion uses, without the game: the tools, every UnityPy module (some import texture codecs
     that read data files as they load: etcpak and astc_encoder ask archspec about the CPU), UnityPy's FMOD, the texture
     decoder, numpy, Pillow, LZ4, libsndfile's Vorbis encoder (a short tone to a temporary file) and the file dialog's
-    tkinter. With --game, also one of the game's sounds through the sound step's own path (UnityPy and FMOD to WAV,
+    library (Windows' comdlg32). With --game, also one of the game's sounds through the sound step's own path (UnityPy and FMOD to WAV,
     then Ogg Vorbis to a temporary file)."""
     import importlib
     import pkgutil
@@ -271,7 +287,7 @@ def selftest(game=None):
                                                             importlib.import_module("PIL").__version__))
     check("LZ4", lz4)
     check("Vorbis (libsndfile)", vorbis)
-    check("tkinter (the file dialog)", lambda: importlib.import_module("tkinter.filedialog") and None)
+    check("the file dialog", lambda: "comdlg32 GetOpenFileNameW" if ctypes.windll.comdlg32.GetOpenFileNameW else "missing")
     print("selftest: %s" % ("ok" if ok else "FAILED"))
     return 0 if ok else 1
 
@@ -287,16 +303,19 @@ def finish(code, pause):
 
 def main():
     ap = argparse.ArgumentParser(prog="360convert", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("path", nargs="?", help="Cuphead.exe or your Cuphead folder (dropped on 360convert.cmd): the same as --game")
     ap.add_argument("--game", help="your Cuphead folder (the one holding Cuphead.exe); without it a dialog asks")
     ap.add_argument("--workers", type=int, default=0, help="texture worker processes (default: from the PC's cores and memory)")
     ap.add_argument("--work", help="the folder for the working files (default: cuphead360_work beside cuphead360)")
     ap.add_argument("--keep-work", action="store_true", help="keep the working files at the end")
     ap.add_argument("--no-pause", action="store_true", help="don't wait for Enter at the end")
-    ap.add_argument("--licenses", action="store_true", help="print the licenses of the libraries inside 360convert.exe")
+    ap.add_argument("--licenses", action="store_true", help="print the licenses of the libraries in the 360convert folder")
     ap.add_argument("--selftest", action="store_true",
-                    help="check the libraries inside 360convert.exe load (no game needed; with --game, one of its sounds too)")
+                    help="check the libraries in the 360convert folder load (no game needed; with --game, one of its sounds too)")
     a = ap.parse_args()
-    pause = getattr(sys, "frozen", False) and not a.no_pause
+    if a.path and not a.game:
+        a.game = a.path if os.path.isdir(a.path) else os.path.dirname(os.path.abspath(a.path))
+    pause = not a.no_pause   # 360convert.cmd's window stays open to be read
     root = here()
     if a.licenses:
         p = os.path.join(root, "THIRD_PARTY_NOTICES.txt")

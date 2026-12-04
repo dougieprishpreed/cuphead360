@@ -27,9 +27,9 @@ from installing the tools to putting the build on a USB drive, is in
 [docs/BUILDING.md](docs/BUILDING.md). In outline:
 
 1. Build the console program, `default.xex`, following the guide.
-2. Run **360convert.exe**: it makes a `cuphead360` folder where you run it,
-   asks for your `Cuphead.exe`, and converts the game's objects, textures and
-   sounds into that folder. It needs about 40 GB free while it works and
+2. Run **360convert.cmd** in the `360convert` folder: it makes a
+   `cuphead360` folder beside it, asks for your `Cuphead.exe`, and converts
+   the game's objects, textures and sounds into that folder. It needs about 40 GB free while it works and
    takes an hour or two.
 3. Add your build to that folder: `python tools\stage_console.py --to
    <your cuphead360 folder> --build-only`.
