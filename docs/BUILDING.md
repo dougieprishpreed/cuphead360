@@ -276,15 +276,12 @@ ls /opt/ctr360-xsdk/toolchain/bin/powerpc-xsdk-elf-gcc /opt/ctr360-xsdk/glslang/
 Back in the Windows Command Prompt, in `cuphead360`:
 
 ```
-python tools\build_console.py --stage xsdk --release --distro Debian
+python tools\build_console.py --stage xsdk --distro Debian
 ```
 
-`--release` makes the release build: the default log and nothing else. The
-development switches described under "Play" (`invincible.txt`, `env.txt`,
-`profile.txt`, `full60.txt`, `nofold.txt`, `nodecommit.txt`) and the CPU
-probes at start are left out of it; its log's first line ends with
-"release build". Without `--release` you get the development build, with
-all of them. Switching between the two compiles only two files again.
+One build serves both testing and play: the switches described under "Play"
+(`invincible.txt`, `env.txt`, `profile.txt`, `full60.txt`, `nofold.txt`,
+`nodecommit.txt`) do nothing unless their file is next to `default.xex`.
 
 It runs `console/xsdk/build.sh` in the distro, which compiles the shaders,
 the player's C and the host program, two files at a time (GCC takes over a
@@ -375,7 +372,7 @@ levels. The estimate is calibrated from a console run's log
 By default the game times its own phases and logs each scene's frame times,
 hitches and texture counts. Two empty files next to `default.xex` change
 that: `quiet.txt` turns the phase timing off too (only frame times and
-hitch counts stay), and `profile.txt` (a development build only) turns on
+hitch counts stay), and `profile.txt` turns on
 everything (each script's time, a line per texture loaded and per slow
 frame), which costs some smoothness. `nolog.txt` writes nothing after the log's first line, to judge
 by feel what logging costs. Delete the file to go back. The log is written
@@ -385,12 +382,12 @@ moment, and when you quit, so play never waits behind it.
 The run-and-gun levels run at a locked 30 frames a second, drawn at 60 (the
 console draws a frame in between, each sprite moved on by half its last
 step); the boss fights run at a real 60. `full60.txt` next to `default.xex`
-(a development build only) turns the locked 30 off everywhere. `locked30.txt` names more levels to run
+turns the locked 30 off everywhere. `locked30.txt` names more levels to run
 that way, one a line, by their scene name with or without `scene_level_`
 (for example `flying_blimp` for Hilda Berg); `#` starts a note.
 
 For playing every level through as a test, `invincible.txt` next to
-`default.xex` (a development build only) keeps the game's own debug
+`default.xex` keeps the game's own debug
 invincibility on: hits and pits
 take no hearts. The log's first lines say so. Delete it for normal play.
 On the PC the same switch is the player's `--invincible 1` argument.

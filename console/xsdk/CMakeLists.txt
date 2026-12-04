@@ -57,8 +57,7 @@ file(GLOB PLAYER_COLD "${CH360_PLAYER_C}/*_cold.c")
 set(CH360_COLD_OPTIONS "-Os" CACHE STRING "the rarely-run files' options (build.sh: CH360_COLD_OPTIONS)")
 set_source_files_properties(${PLAYER_COLD} PROPERTIES COMPILE_OPTIONS "${CH360_COLD_OPTIONS}")
 
-add_executable(cuphead360 "${CONSOLE}/xsdk/main.cpp" "${CONSOLE}/xsdk/big_alloc.c" "${CONSOLE}/xsdk/probe64.c"
-    "${CONSOLE}/xsdk/probe64_raw.S" "${CH360_SHADERS}/ch360_shaders.c")
+add_executable(cuphead360 "${CONSOLE}/xsdk/main.cpp" "${CONSOLE}/xsdk/big_alloc.c" "${CH360_SHADERS}/ch360_shaders.c")
 target_include_directories(cuphead360 PRIVATE "${CONSOLE}" "${CH360_SHADERS}")
 target_include_directories(cuphead360 SYSTEM PRIVATE
     "${VULKAN4XENON}/include" "${VULKAN4XENON}/third_party/vulkan-headers/include")
@@ -66,7 +65,7 @@ target_compile_options(cuphead360 PRIVATE ${COMMON_FLAGS})
 set_source_files_properties("${CONSOLE}/xsdk/main.cpp" PROPERTIES COMPILE_OPTIONS
     "-std=gnu++11;-Wall;-Wextra;-Wno-unused-parameter;-Wno-missing-field-initializers;-Wno-unused-function")
 set_source_files_properties("${CH360_SHADERS}/ch360_shaders.c" PROPERTIES COMPILE_OPTIONS "-std=gnu99;-w")
-set_source_files_properties("${CONSOLE}/xsdk/big_alloc.c" "${CONSOLE}/xsdk/probe64.c" PROPERTIES COMPILE_OPTIONS
+set_source_files_properties("${CONSOLE}/xsdk/big_alloc.c" PROPERTIES COMPILE_OPTIONS
     "-std=gnu99;-Wall;-Wextra")
 if(CH360_GIT_COMMIT)
     target_compile_definitions(cuphead360 PRIVATE CH360_GIT_COMMIT="${CH360_GIT_COMMIT}")
@@ -77,13 +76,6 @@ option(CH360_TEST64 "the 64-bit test build" OFF)
 set(CH360_TEST_NAME "cuphead360_test" CACHE STRING "the test build's name: its .xex and .txt log")
 if(CH360_TEST64)
     target_compile_definitions(cuphead360 PRIVATE CH360_TEST64 CH360_TEST_NAME="${CH360_TEST_NAME}")
-endif()
-# The release build (build.sh with CH360_RELEASE=1, build_console.py --release): the default log only; the test
-# switches beside the XEX (invincible.txt, env.txt, profile.txt, nofold.txt, nodecommit.txt, full60.txt) and the CPU
-# probes are left out. Set on main.cpp and ch360_imports.c alone, so switching doesn't compile the player again.
-option(CH360_RELEASE "the release build" OFF)
-if(CH360_RELEASE)
-    set_property(SOURCE "${CONSOLE}/xsdk/main.cpp" "${CONSOLE}/ch360_imports.c" APPEND PROPERTY COMPILE_DEFINITIONS CH360_RELEASE)
 endif()
 
 # The hot code in the middle of .text (cuphead360.ld, xsdk's script with rules ahead of its `*(.text .text.*)`): the
