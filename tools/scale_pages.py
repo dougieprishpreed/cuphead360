@@ -70,20 +70,28 @@ def main():
     src_dir, out_dir = os.path.join(a.data, "ctexc"), os.path.join(a.data, "ctexs")
     os.makedirs(out_dir, exist_ok=True)
     if a.atlas:
-        want_scales = dict((x, [int(s) for s in a.scale.split(",") if s]) for x in a.atlas.split(",") if x)
+        shipped, tried = {}, dict((x, [int(s) for s in a.scale.split(",") if s]) for x in a.atlas.split(",") if x)
     else:
         import stage_console
         shipped, tried = stage_console.art_scales()
-        want_scales = dict(tried)
-        for n, p in shipped.items():
-            want_scales[n] = sorted(set(want_scales.get(n, [])) | {p})
-    names = sorted(want_scales)
-    scales = sorted(set(s for v in want_scales.values() for s in v))
+    names = sorted(set(shipped) | set(tried))
+
+    def page_scales(f):
+        # The longest name of each kind (an atlas's line over its group's), as tools/stage_console.py packs them: the
+        # size the page ships at and the sizes to try. A try line for one atlas of a shipped group
+        # ("saltbaker_phase2_saltbaker" in "saltbaker_phase2") keeps the group's shipped copy.
+        out = set()
+        for kind in (tried, shipped):
+            hits = [x for x in kind if "atlas_%s_" % x in f]
+            if hits:
+                v = kind[max(hits, key=len)]
+                out |= set(v) if isinstance(v, list) else {v}
+        return sorted(out)
+    scales = sorted(set(s for v in tried.values() for s in v) | set(shipped.values()))
     pages = sorted(f for f in os.listdir(src_dir) if f.endswith(".ctx") and any("atlas_%s_" % n in f for n in names))
     jobs, want = [], set()
     for f in pages:
-        n = max((x for x in names if "atlas_%s_" % x in f), key=len)   # the longest name: an atlas's line over its group's
-        for s in want_scales[n]:
+        for s in page_scales(f):
             src = os.path.join(src_dir, f)
             dst = os.path.join(out_dir, "%s_s%d.ctx" % (f[:-4], s))
             want.add(os.path.basename(dst))

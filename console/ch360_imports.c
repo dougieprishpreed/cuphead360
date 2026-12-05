@@ -1807,8 +1807,9 @@ void ch360_staged_name(const char* key, size_t len, char* out) {
  * at that size, under the full pages' names (only logged: no other size to choose). For a level whose
  * art doesn't fit the console's memory at full size: Glumstone draws about 150 MB of pages within any two seconds of
  * its first phase against ~195 MB of room, and kept letting go of pages it needed again a moment later (the
- * forty-third run: 59% of its frames at 60, 33 hitches in every 300); the levels that play smoothly draw 50-80. */
-#define ART_SCALES 32
+ * forty-third run: 59% of its frames at 60, 33 hitches in every 300); the levels that play smoothly draw 50-80.
+ * 64 names: GameData's list reached 32 (the fiftieth run's), the old limit, and a name past it went unread. */
+#define ART_SCALES 64
 static struct { char name[64]; int pct, shipped; } art_scales[ART_SCALES];
 static unsigned art_scale_n;
 
@@ -1827,7 +1828,12 @@ static void art_scale_read(const char* path) {
         else continue;
         for (i = 0; i < art_scale_n && strcmp(art_scales[i].name, name) != 0; i++) {}
         if (i == art_scale_n) {
-            if (art_scale_n == ART_SCALES) continue;
+            if (art_scale_n == ART_SCALES) {
+                char msg[160];
+                int n = snprintf(msg, sizeof(msg), "artscale: no room for %s (%d names at most): left out\n", name, ART_SCALES);
+                if (n > 0) ch360_plat_log(msg, (size_t)(n < (int)sizeof(msg) ? n : (int)sizeof(msg) - 1));
+                continue;
+            }
             art_scale_n++;
             strcpy(art_scales[i].name, name);
             art_scales[i].pct = 100;

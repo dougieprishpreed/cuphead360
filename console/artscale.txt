@@ -43,6 +43,11 @@ dragonlevel_rain 50
 devillevelp1 75
 devillevelp3 65
 bg_devil_smoke 50
+# The fiftieth run: his first phase hitched "every time something happened". A 90-s first phase (work/t64) draws 178 MB
+# in each 30 s (his first phase's atlas 75 MB of it, the background 32-44, the smoke 27), his attacks' pages read again. Copies to try: frames
+# over 8 ms late 337 / 223 / 133 -> 168 / 112 / 65, nearly all of what is left the third phase's first seconds.
+try devillevelp1 65
+try devillevelbg 75
 # Moonshine Mob's anteater and boss (phase 3's art only): 118-132 / 123-159.
 rumrunners_phase3 70
 # Mortimer Freeze, first two phases: 118-132 / 125-150 (its background ~95 MB).
@@ -80,6 +85,19 @@ saltbaker_phase1_dough 65
 saltbaker_phase1_doughsmall 65
 saltbaker_phase1_sugar 65
 saltbaker_phase1_strawberries 65
+# The fiftieth run (2026-12-04): still slow at each first-phase attack and the move into the second phase. Long-phase
+# traces (work/t64: the user's loadout, 45-s phases) draw 179 MB in his first phase (the sugar 40, the lime 37, the
+# dough 37) and 136 MB of new pages in the second's first 15 s (him 89, the first phase's end 47). Copies to try: frames
+# over 8 ms late at 170 / 190 / 210 MB 153 / 118 / 83 -> 72 / 45 / 32 (the second phase at 65: 102 / 54 / 40).
+try saltbaker_phase1_sugar 55
+try saltbaker_phase1_lime 55
+try saltbaker_phase1_limesmall 55
+try saltbaker_phase1_dough 55
+try saltbaker_phase1_doughsmall 55
+try saltbaker_phase1_strawberries 55
+try saltbaker_phase1_end 50
+try saltbaker_phase2_saltbaker 60
+try saltbaker_phase2_small 60
 # Rumor Honeybottoms, first phase (the forty-sixth run: 81-91% of frames at 60 there, 94-99% after, at full size; its
 # first phase read pages 4 ms a frame): 86 / 93, the level's atlas 73 of it.
 beelevel 85

@@ -687,17 +687,22 @@ namespace Cuphead360.Engine
         /// <summary>
         /// Every sprite an object's hierarchy shows and every clip of its animators, read ahead: a prefab the game makes
         /// copies of in play (the equipped weapons' shots and EX, the super: Cuphead360.Player's PlayerKit, at a level's
-        /// hold). The sprites and clips asked for.
+        /// hold). The sprites and clips asked for. <paramref name="skip"/>: a part of it the copy won't show (a super's
+        /// other character: AbstractPlayerSuper.Create switches the Cuphead or Mugman child off), left out with its
+        /// animators and, from an animator above it, the sprite swaps aimed at it (the ghost super's frames of both
+        /// characters: 38 MB of pages asked for at every level's hold, half of them never drawn).
         /// </summary>
-        public static int AheadHierarchy(UnityEngine.Object root)
+        public static int AheadHierarchy(UnityEngine.Object root, UnityEngine.Object skip = null)
         {
             if (ReadAhead == null || root == null) return 0;
             var go = root is GameObject g ? Objects.GO(g) : Objects.Comp(root)?.GameObject;
             if (go?.Transform == null) return 0;
+            var skipT = skip == null ? null : (skip is GameObject sg ? Objects.GO(sg) : Objects.Comp(skip)?.GameObject)?.Transform;
+            if (skipT == go.Transform) skipT = null;
             int n = 0;
             void Walk(NTransform t, int depth)
             {
-                if (t?.GameObject == null || depth > 16) return;
+                if (t?.GameObject == null || depth > 16 || t == skipT) return;
                 foreach (var c in t.GameObject.Components)
                 {
                     if (c is NSpriteRenderer sr && sr.Sprite != null)
@@ -706,12 +711,54 @@ namespace Cuphead360.Engine
                         n++;
                     }
                     else if (c is NAnimator a && a.Controller != null && ControllerData.Of(a.Controller) is ControllerData d)
-                        foreach (var clip in d.Clips) { AheadClip(clip); n++; }
+                    {
+                        var skipPaths = skipT == null ? null : PathsBelow(t, skipT);
+                        foreach (var clip in d.Clips) { if (skipPaths == null) AheadClip(clip); else AheadClipExcept(clip, skipPaths); n++; }
+                    }
                 }
                 foreach (var ch in t.Children) Walk(ch, depth + 1);
             }
             Walk(go.Transform, 0);
             return n;
+        }
+
+        /// <summary>
+        /// The animation paths (Crc32 of "Child/Grandchild", as clips' bindings name them) of <paramref name="part"/> and
+        /// everything under it, from the animator on <paramref name="animRoot"/>; null when the part isn't under it.
+        /// </summary>
+        static HashSet<uint> PathsBelow(NTransform animRoot, NTransform part)
+        {
+            string path = null;
+            for (var t = part; t != null && t != animRoot; t = t.Parent)
+                path = path == null ? t.GameObject?.Name ?? "" : (t.GameObject?.Name ?? "") + "/" + path;
+            bool under = false;
+            for (var t = part; t != null; t = t.Parent) if (t == animRoot) { under = true; break; }
+            if (!under || path == null) return null;
+            var set = new HashSet<uint>();
+            void Add(NTransform t, string p)
+            {
+                set.Add(Icalls.Crc32(p));
+                foreach (var ch in t.Children) if (ch?.GameObject != null) Add(ch, p + "/" + ch.GameObject.Name);
+            }
+            Add(part, path);
+            return set;
+        }
+
+        /// <summary>A clip's sprites read ahead but those its sprite swaps show on the skipped paths.</summary>
+        static void AheadClipExcept(ClipData clip, HashSet<uint> skipPaths)
+        {
+            if (clip == null) return;
+            var idx = new List<int>();
+            foreach (var b in clip.Bindings)
+                if (b.IsPPtr && !skipPaths.Contains(b.Path)) clip.PPtrIndices(b.FirstCurve, idx);
+            var seen = new HashSet<int>();
+            foreach (int i in idx)
+            {
+                if (i < 0 || i >= clip.PPtrs.Length || !seen.Add(i)) continue;
+                var o = clip.PPtrs[i];
+                if (o is Sprite s) Ahead(s);
+                else if (o is Texture2D tex) ReadAhead(tex, new Vector4(0, 0, 1, 1));
+            }
         }
 
         static void AheadClip(ClipData clip)

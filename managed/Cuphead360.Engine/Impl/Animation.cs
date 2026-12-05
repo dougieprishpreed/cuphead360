@@ -199,6 +199,28 @@ namespace Cuphead360.Engine
             i -= denseCount;
             return i < constCount ? constants[i] : 0f;
         }
+
+        /// <summary>
+        /// The PPtrs indices a PPtr curve (a sprite swap) shows, added to <paramref name="into"/>: its keys' values
+        /// (streamed: a stepped curve's keys hold the index as their constant term), its frames' (dense) or its one value.
+        /// </summary>
+        public void PPtrIndices(int i, List<int> into)
+        {
+            if (i < streamedCount)
+            {
+                var c = keyCoeffs[i];
+                for (int k = 0; k * 4 + 3 < c.Length; k++) into.Add((int)Math.Floor(c[k * 4 + 3] + 0.0001f));
+                return;
+            }
+            i -= streamedCount;
+            if (i < denseCount)
+            {
+                for (int f = 0; f < denseFrames; f++) into.Add((int)Math.Floor(dense[f * denseCount + i] + 0.0001f));
+                return;
+            }
+            i -= denseCount;
+            if (i < constCount) into.Add((int)Math.Floor(constants[i] + 0.0001f));
+        }
     }
 
     /// <summary>The runtime constant of an AnimatorController (or an override of one).</summary>
