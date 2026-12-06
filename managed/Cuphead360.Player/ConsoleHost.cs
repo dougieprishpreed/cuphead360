@@ -495,6 +495,8 @@ namespace Cuphead360.Player
                 // Once a second in play: the scene's fonts kept read (RenderList.KeepFontsAhead), and the short clips
                 // of what was made since the load read ahead (Audio.PreloadFresh: the player's, made as a level starts).
                 if (n % 60 == 30 && !Cuphead360.Engine.SceneLoader.Loading) { RenderList.KeepFontsAhead(); Audio.PreloadFresh(more: true); }
+                // A full super meter: the super's pages asked for again (PlayerKit.Watch)
+                if (n % 15 == 7 && !levelHolding && !Cuphead360.Engine.SceneLoader.Loading) PlayerKit.Watch();
                 long built = System.Diagnostics.Stopwatch.GetTimestamp(), allocBuilt = PlayerLoop.Profile ? GC.GetAllocatedBytesForCurrentThread() : 0;
                 var views = RenderList.Build();
                 long listed = System.Diagnostics.Stopwatch.GetTimestamp(), allocListed = PlayerLoop.Profile ? GC.GetAllocatedBytesForCurrentThread() : 0;
@@ -840,6 +842,7 @@ namespace Cuphead360.Player
         static long levelFrom, levelProgressAt;
         static bool levelHolding, levelSettled;
         static readonly bool levelHoldOff = Environment.GetEnvironmentVariable("CH360_LEVEL_HOLD") == "0";
+        static readonly bool holdWhole = Environment.GetEnvironmentVariable("CH360_AHEAD_HOLD_WHOLE") == "1";
         // CH360_HOLD_SCRIPTED=1: the holds in scripted runs too (PC checks of them; scripted runs skip them otherwise)
         static readonly bool holdScripted = Environment.GetEnvironmentVariable("CH360_HOLD_SCRIPTED") == "1";
 
@@ -855,6 +858,7 @@ namespace Cuphead360.Player
                 levelLoads = loads;
                 if (!Cuphead360.Engine.SceneLoader.Prepared(name)) return false;
                 levelHolding = true;
+                RenderList.HoldAhead = holdWhole;   // CH360_AHEAD_HOLD_WHOLE=1: next states read whole while the game is held
                 levelFrom = levelProgressAt = now;
                 levelPending = int.MaxValue;
                 levelFrames = levelSprites = levelClear = levelKit = 0;
@@ -886,6 +890,7 @@ namespace Cuphead360.Player
             if (done || now - levelFrom > 12 * hz)
             {
                 levelHolding = false;
+                RenderList.HoldAhead = false;
                 Console.WriteLine($"LEVEL hold {name}: {levelFrames} frames, {(now - levelFrom) * 1000 / hz} ms; {levelSprites} sprites read ahead, {levelKit} for the player's weapons and super, "
                     + $"{levelUnbound} with no atlas; the last frame waited for {waited} textures, {TexturesPending()} still coming, {atlases} atlases asked for{(done ? "" : " (gave up)")}");
                 return false;

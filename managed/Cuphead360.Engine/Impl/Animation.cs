@@ -26,6 +26,10 @@ namespace Cuphead360.Engine
         public Event[] Events = new Event[0];
         /// <summary>The frame its sprites' textures were last asked to be read ahead (RenderList.ReadAhead).</summary>
         public int AheadFrame = int.MinValue / 2;
+        /// <summary>The frame its first part's were (RenderList.AheadClipLead: a state an animator may go to next).</summary>
+        public int LeadAheadFrame = int.MinValue / 2;
+        int[] shownOrder;
+        float[] shownAt;
         // Streamed: per curve, key times and cubic coefficients.
         float[][] keyTimes = new float[0][];
         float[][] keyCoeffs = new float[0][];
@@ -201,6 +205,57 @@ namespace Cuphead360.Engine
         }
 
         /// <summary>
+        /// Its PPtrs (the sprites its swaps show) in the order the clip first shows them, <paramref name="at"/> when
+        /// (seconds from the clip's start, aligned with <paramref name="order"/>); one no swap shows comes last, at the
+        /// clip's length. Made once.
+        /// </summary>
+        public void Shown(out int[] order, out float[] at)
+        {
+            if (shownOrder == null)
+            {
+                var first = new float[PPtrs.Length];
+                for (int i = 0; i < first.Length; i++) first[i] = float.MaxValue;
+                void Note(float v, float t)
+                {
+                    int idx = (int)Math.Floor(v + 0.0001f);
+                    if (idx < 0 || idx >= first.Length || float.IsNaN(t) || float.IsPositiveInfinity(t)) return;
+                    if (t < 0f) t = 0f;
+                    if (t < first[idx]) first[idx] = t;
+                }
+                foreach (var b in Bindings)
+                {
+                    if (!b.IsPPtr) continue;
+                    int i = b.FirstCurve;
+                    if (i < streamedCount)
+                    {
+                        var kt = keyTimes[i];
+                        var c = keyCoeffs[i];
+                        for (int k = 0; k < kt.Length && k * 4 + 3 < c.Length; k++) Note(c[k * 4 + 3], kt[k] - Start);
+                        continue;
+                    }
+                    i -= streamedCount;
+                    if (i < denseCount)
+                    {
+                        for (int f = 0; f < denseFrames; f++)
+                            Note(dense[f * denseCount + i], denseBegin + (denseRate > 0f ? f / denseRate : 0f) - Start);
+                        continue;
+                    }
+                    i -= denseCount;
+                    if (i < constCount) Note(constants[i], 0f);
+                }
+                var ord = new int[first.Length];
+                for (int i = 0; i < ord.Length; i++) { ord[i] = i; if (first[i] > Length) first[i] = Length; }
+                Array.Sort(ord, (x, y) => { int c = first[x].CompareTo(first[y]); return c != 0 ? c : x.CompareTo(y); });
+                var times = new float[ord.Length];
+                for (int k = 0; k < ord.Length; k++) times[k] = first[ord[k]];
+                shownAt = times;
+                shownOrder = ord;
+            }
+            order = shownOrder;
+            at = shownAt;
+        }
+
+        /// <summary>
         /// The PPtrs indices a PPtr curve (a sprite swap) shows, added to <paramref name="into"/>: its keys' values
         /// (streamed: a stepped curve's keys hold the index as their constant term), its frames' (dense) or its one value.
         /// </summary>
@@ -226,6 +281,25 @@ namespace Cuphead360.Engine
     /// <summary>The runtime constant of an AnimatorController (or an override of one).</summary>
     public sealed class ControllerData
     {
+        /// <summary>
+        /// Per layer, the states the game played itself (Animator.Play / CrossFade) and the frame it last did, the most
+        /// recent first: no transition leads to them, so NAnimator.ReadAheadNext had no way to see them coming (the
+        /// player's EX poses, Ex.Forward_Ground and the rest: LevelPlayerAnimationController.OnEx plays them by name).
+        /// </summary>
+        internal List<(int state, int frame)>[] Played;
+
+        internal void NotePlayed(int layer, int state)
+        {
+            if (layer < 0 || layer >= Layers.Length) return;
+            Played ??= new List<(int, int)>[Layers.Length];
+            var l = Played[layer] ??= new List<(int, int)>();
+            for (int i = 0; i < l.Count; i++) if (l[i].state == state) { l.RemoveAt(i); break; }
+            l.Insert(0, (state, Clock.FrameCount));
+            if (l.Count > PlayedKept) l.RemoveAt(l.Count - 1);
+        }
+
+        internal const int PlayedKept = 8;
+
         /// <summary>
         /// A layer: a state machine and which of its states' motion sets it plays. A synced layer (motion set
         /// above 0) has no states of its own: it shows its source layer's state (the layer playing set 0 of
@@ -964,6 +1038,8 @@ namespace Cuphead360.Engine
                 aheadStates[li] = cur.State;
                 var s = StateAt(src, cur.State);
                 if (s == null) continue;
+                // The state it entered: the rest of its clip (as a state it might go to, only its first part was asked).
+                if (LeadSeconds > 0f) RenderList.AheadClipOf(ClipAt(li, s));
                 var m = Data.Machines[Data.Layers[src].Machine];
                 // The states it can go to next, and the machine's from any state (form changes, hits, deaths), then
                 // the ones after those, nearest first: two steps of lead. With one, a boss's attack reached the state
@@ -972,13 +1048,51 @@ namespace Cuphead360.Engine
                 aheadNext.Clear();
                 Destinations(m, s.Transitions);
                 Destinations(m, m.AnyState);
-                for (int k = 0, first = aheadNext.Count; k < first && aheadNext.Count < MaxAheadStates; k++)
+                int first = aheadNext.Count;
+                // and the states the game played on this layer itself in the last minute (ControllerData.Played: no
+                // transition leads to them; the player's EX poses waited for their pages at every use in a long fight)
+                if (AheadPlayed && LeadSeconds > 0f && Data.Played?[src] is List<(int state, int frame)> played)
+                    foreach (var (ps, pf) in played)
+                        if (Clock.FrameCount - pf <= PlayedFrames && ps != cur.State && !aheadNext.Contains(ps)) aheadNext.Add(ps);
+                for (int k = 0; k < first && aheadNext.Count < MaxAheadStates; k++)
                     if (StateAt(src, aheadNext[k]) is ControllerData.State ns) Destinations(m, ns.Transitions);
-                for (int k = 0; k < aheadNext.Count && k < MaxAheadStates; k++) RenderList.AheadClipOf(ClipAt(li, StateAt(src, aheadNext[k])));
+                // their first parts (whole under a scene's hold: RenderList.HoldAhead)
+                bool lead = LeadSeconds > 0f && !RenderList.HoldAhead;
+                for (int k = 0; k < aheadNext.Count && k < MaxAheadStates; k++)
+                {
+                    var clip = ClipAt(li, StateAt(src, aheadNext[k]));
+                    if (lead) RenderList.AheadClipLead(clip, LeadSeconds);
+                    else RenderList.AheadClipOf(clip);
+                }
             }
         }
 
         const int MaxAheadStates = 16;
+        const int PlayedFrames = 3600;   // a state the game played itself counts as one it may go to for a minute
+
+        /// <summary>
+        /// CH360_AHEAD_PLAYED=1: the states the game played itself (ControllerData.Played) read ahead as next states.
+        /// Off: in a long-phase trace of Esther Winchester they asked 10-14 MB of her first phase's attacks every 15 s
+        /// that weren't drawn in the next 10 (she plays them by name too, every 15-20 s), and her move into the second
+        /// phase had 30 frames over 50 ms at 170 MB against 12 without (simulated).
+        /// </summary>
+        internal static readonly bool AheadPlayed = Environment.GetEnvironmentVariable("CH360_AHEAD_PLAYED") == "1";
+
+        /// <summary>
+        /// How much of a state it might go to next is read ahead: the sprites its clip shows in its first this many
+        /// seconds (the rest when it enters the state, the first part's showing the lead). Whole clips of every
+        /// possible next state kept a boss's memory full of attacks he didn't make: of what the Devil's read-ahead
+        /// asked for in a PC trace with the user's loadout, 100-150 MB each 15 s wasn't drawn in the next 10 s (his
+        /// third phase's art all through his first, Ms. Chalice's for Cuphead), and the fifty-first run's Devil read
+        /// 807 MB from the drive in one fight. CH360_AHEAD_LEAD_MS: the lead in ms (0: whole clips, as before).
+        /// </summary>
+        static readonly float LeadSeconds = LeadFromEnv();
+
+        static float LeadFromEnv()
+        {
+            var v = Environment.GetEnvironmentVariable("CH360_AHEAD_LEAD_MS");
+            return v != null && int.TryParse(v, out int ms) ? ms / 1000f : 0.5f;
+        }
         static readonly List<int> aheadNext = new List<int>();
 
         // The states transitions lead to (through selectors), each once, onto aheadNext.
@@ -2070,6 +2184,7 @@ namespace Cuphead360.Engine
                 Log.Line($"TRACE anim frame {Clock.FrameCount} {a.GameObject.Name}: window opened by its play of {hash:X8} on layer {layer}");
             }
             if (a.TraceNow) Log.Line($"TRACE anim frame {Clock.FrameCount} {a.GameObject.Name} play layer {layer} state {hash:X8} (#{st}) at {normalizedTime} cross {cross}");
+            if (hash != 0 && NAnimator.AheadPlayed) a.Data.NotePlayed(layer, st);   // a state the read-ahead expects again (NAnimator.ReadAheadNext)
             if (cross.HasValue) { l.PendingCross = (st, cross.Value, offset, fixedTime); l.PendingPlay = null; }
             else
             {

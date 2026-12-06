@@ -612,6 +612,15 @@ namespace Cuphead360.Engine
         // be let go to make its room).
         static bool sceneAsk;
 
+        /// <summary>
+        /// Set through a scene's hold (Cuphead360.Player's ConsoleHost, CH360_AHEAD_HOLD_WHOLE=1): the states an animator
+        /// may go to next asked for whole there (NAnimator.ReadAheadNext), not only their first part. Off: over every
+        /// level's traced play it came out even (frames over 50 ms at 150/170/190 MB 441/256/166 without, 452/244/147
+        /// with; Hilda Berg and Cagney better, Djimmi, Cala Maria and Perilous Piers worse), and its
+        /// reads compete with the warm start's (the level's own learned art) for the hold's room.
+        /// </summary>
+        public static bool HoldAhead;
+
         // The persistent objects' sprites and every clip of their animators (the scene loader's iris wipe, which
         // opens on the new scene): asked for with it, so the host's making room for it never lets them go.
         static void PersistentAhead()
@@ -751,23 +760,39 @@ namespace Cuphead360.Engine
             var idx = new List<int>();
             foreach (var b in clip.Bindings)
                 if (b.IsPPtr && !skipPaths.Contains(b.Path)) clip.PPtrIndices(b.FirstCurve, idx);
-            var seen = new HashSet<int>();
-            foreach (int i in idx)
-            {
-                if (i < 0 || i >= clip.PPtrs.Length || !seen.Add(i)) continue;
-                var o = clip.PPtrs[i];
-                if (o is Sprite s) Ahead(s);
-                else if (o is Texture2D tex) ReadAhead(tex, new Vector4(0, 0, 1, 1));
-            }
+            var keep = new bool[clip.PPtrs.Length];
+            foreach (int i in idx) if (i >= 0 && i < keep.Length) keep[i] = true;
+            // in the order the clip first shows them, as AheadClip
+            clip.Shown(out var order, out _);
+            foreach (int i in order) if (keep[i]) AheadObject(clip.PPtrs[i]);
         }
 
+        // A clip's sprites in the order it first shows them (the loader reads its asks in order: the first frames first).
         static void AheadClip(ClipData clip)
         {
             if (clip == null || (!sceneAsk && Clock.FrameCount - clip.AheadFrame < ClipAheadFrames)) return;
             clip.AheadFrame = Clock.FrameCount;
-            foreach (var o in clip.PPtrs)
-                if (o is Sprite s) Ahead(s);
-                else if (o is Texture2D t) ReadAhead(t, new Vector4(0, 0, 1, 1));   // a texture curve's (the scene loader's iris wipe)
+            clip.Shown(out var order, out _);
+            foreach (int i in order) AheadObject(clip.PPtrs[i]);
+        }
+
+        /// <summary>
+        /// The sprites a clip shows in its first <paramref name="seconds"/>: a state an animator may go to next
+        /// (NAnimator.ReadAheadNext; the rest is asked for when it enters the state).
+        /// </summary>
+        internal static void AheadClipLead(ClipData clip, float seconds)
+        {
+            if (ReadAhead == null || clip == null) return;
+            if (!sceneAsk && (Clock.FrameCount - clip.LeadAheadFrame < ClipAheadFrames || Clock.FrameCount - clip.AheadFrame < ClipAheadFrames)) return;
+            clip.LeadAheadFrame = Clock.FrameCount;
+            clip.Shown(out var order, out var at);
+            for (int k = 0; k < order.Length && (k == 0 || at[k] <= seconds); k++) AheadObject(clip.PPtrs[order[k]]);
+        }
+
+        static void AheadObject(UnityEngine.Object o)
+        {
+            if (o is Sprite s) Ahead(s);
+            else if (o is Texture2D t) ReadAhead(t, new Vector4(0, 0, 1, 1));   // a texture curve's (the scene loader's iris wipe)
         }
 
         /// <summary>

@@ -576,11 +576,14 @@ struct Tex {
     bool warm;               // read by the warm start (Renderer::warm) and not drawn yet: the first to give way
     unsigned warm_rank;      // its place in the scene's learned list (the later, the sooner it gives way)
     unsigned warm_gen;       // the scene whose warm start asked for it (Renderer::warm_gen_): its room never comes from these
+    unsigned asked_frame;    // the last frame the read-ahead asked for it (prefetch): the lead a wait had (TEXWAIT lines)
+    unsigned drawn_frame;    // the last frame that drew it (last_used also counts asks and its load)
+    unsigned raw;            // its pixels' bytes as stored in the pack (bytes: the GPU's size of its image)
     Tex() : image(VK_NULL_HANDLE), mem(VK_NULL_HANDLE), view(VK_NULL_HANDLE), set(VK_NULL_HANDLE), w(0), h(0),
             format(VK_FORMAT_UNDEFINED), bytes(0), last_used(0), retry_at(0), failed(false), pinned(false), loading(false), prefetching(false),
             pre_wanted(false), unused_pre(false), soft_wanted(false), evicted(false), reloads(0), stored(NULL), stored_n(0), stored_used(0),
             scene_kept(false), waited_frame(0), first_wanted(false), without_logged(false), drawn_since_load(false),
-            evicted_drawn(false), warm(false), warm_rank(0), warm_gen(0) {}
+            evicted_drawn(false), warm(false), warm_rank(0), warm_gen(0), asked_frame(0), drawn_frame(0), raw(0) {}
 };
 static unsigned long long give_way(const Tex& t, unsigned when);
 
@@ -632,6 +635,10 @@ public:
     // texture a frame waited for, by what the read-ahead had done about it; and the frames the read-ahead couldn't
     // make room (memory) with the least free memory then.
     struct WaitCauses { unsigned never, queued, reading, let_go, held_frames, held_low_mb, from_memory, from_drive; } waits_;
+    std::vector<std::pair<int, char> > wait_info_;   // this frame's waits and their causes (finish_waits' TEXWAIT line)
+    unsigned waits_logged_;                          // TEXWAIT lines this scene
+    void wait_report(double ms);
+    void room_report();
     unsigned held_frame_;
     double host_gpu_[GPU_KINDS + 1], host_fill_[2];   // the HOST line's window: GPU ms by kind and in all, fill
     unsigned host_gpu_frames_, host_passes_, host_slow_, host_slow_logged_;
@@ -1716,13 +1723,16 @@ void Renderer::load_for(int id) {
     if (t) {
         if (g_loader && !t->image && !t->failed && !t->key.empty() && t->waited_frame != frame_no_ && frame_no_ >= t->retry_at) {
             t->waited_frame = frame_no_;
+            char why = t->loading ? 'r' : t->pre_wanted ? 'q' : t->evicted ? 'l' : 'n';
             if (t->loading) ++waits_.reading;          // asked ahead (or by an earlier frame), still being read
             else if (t->pre_wanted) ++waits_.queued;   // asked ahead, held back (no room or the rings full)
             else if (t->evicted) ++waits_.let_go;      // let go for room since it was last loaded
             else ++waits_.never;
+            if (wait_info_.size() < 256) wait_info_.push_back(std::make_pair(id, why));
         }
         load(id, *t);
         t->last_used = frame_no_;
+        t->drawn_frame = frame_no_;
         t->unused_pre = false;
         t->first_wanted = false;   // drawn: an ordinary page from here
         t->warm = false;
@@ -1954,6 +1964,7 @@ void Renderer::start_loader() {
     wait_ms_ = 0;
     hold_feed_ = false;
     memset(&waits_, 0, sizeof(waits_));
+    waits_logged_ = 0;
     held_frame_ = 0;
     first_until_ = first_asked_ = first_read_ = first_room_pages_ = 0;
     first_bytes_ = 0;
@@ -2041,6 +2052,7 @@ void Renderer::take_loads(bool all) {
                     if (staging_cached_) memcpy(dst, j->data, j->n);
                     else g_memcpy(dst, j->data, j->n);
                     record_copy(*t, buf, off);
+                    t->raw = j->n;
                     if (j->stored && !j->fresh) ++waits_.from_memory;
                     else ++waits_.from_drive;
                     t->unused_pre = j->pre;
@@ -2080,7 +2092,10 @@ void Renderer::take_loads(bool all) {
 const double WAIT_GIVE_UP_MS = 3000;
 void Renderer::finish_waits() {
     last_waited_ = (unsigned)waiting_.size();
-    if (waiting_.empty()) return;
+    if (waiting_.empty()) {
+        wait_info_.clear();
+        return;
+    }
     double t0 = now_ms();
     for (;;) {
         take_loads(true);
@@ -2113,7 +2128,89 @@ void Renderer::finish_waits() {
         }
     }
     waiting_.clear();
-    wait_ms_ += now_ms() - t0;
+    double waited = now_ms() - t0;
+    wait_ms_ += waited;
+    if (waited > 33 && waits_logged_ < 400) wait_report(waited);
+    wait_info_.clear();
+}
+
+// A frame that waited over 33 ms for its textures (a hitch): the atlases it waited for, how many pages and why (r: asked
+// ahead and still being read, q: asked and held back, l: let go for room since read, n: never asked for), and the
+// shortest lead an ask had (frames before this one). The fifty-first run's log said only how many waits of each kind a
+// fight had: which attacks they were for, and whether their asks came late or their pages were let go, was guesswork.
+void Renderer::wait_report(double ms) {
+    struct Row { char name[48]; unsigned n, r, q, l, nv, lead; } rows[6];
+    unsigned nrows = 0, other = 0;
+    for (size_t k = 0; k < wait_info_.size(); ++k) {
+        Tex* t = tex(wait_info_[k].first);
+        if (!t) continue;
+        const std::string& key = t->key;
+        size_t a = key.find("atlas_"), e = key.find("_CAB-");
+        std::string name = a != std::string::npos && e != std::string::npos && e > a + 6 ? key.substr(a + 6, e - a - 6) : key.substr(0, 24);
+        if (name.size() > 47) name.resize(47);
+        unsigned i = 0;
+        while (i < nrows && strcmp(rows[i].name, name.c_str()) != 0) ++i;
+        if (i == nrows) {
+            if (nrows == 6) {
+                ++other;
+                continue;
+            }
+            memset(&rows[i], 0, sizeof(rows[i]));
+            strcpy(rows[i].name, name.c_str());
+            rows[i].lead = 0xFFFFFFFFu;
+            ++nrows;
+        }
+        Row& r = rows[i];
+        ++r.n;
+        char why = wait_info_[k].second;
+        if (why == 'r') ++r.r; else if (why == 'q') ++r.q; else if (why == 'l') ++r.l; else ++r.nv;
+        if (t->asked_frame && frame_no_ - t->asked_frame < r.lead) r.lead = frame_no_ - t->asked_frame;
+    }
+    char line[480];
+    int n = snprintf(line, sizeof(line), "TEXWAIT frame %u: %u ms for %u pages:", frame_no_, (unsigned)ms, (unsigned)wait_info_.size());
+    for (unsigned i = 0; i < nrows && n > 0 && n < (int)sizeof(line) - 1; ++i) {
+        const Row& r = rows[i];
+        n += snprintf(line + n, sizeof(line) - (size_t)n, "%s %s %u (", i ? "," : "", r.name, r.n);
+        const char* sep = "";
+        if (n < (int)sizeof(line) - 1 && r.r) { n += snprintf(line + n, sizeof(line) - (size_t)n, "%sr%u", sep, r.r); sep = " "; }
+        if (n < (int)sizeof(line) - 1 && r.q) { n += snprintf(line + n, sizeof(line) - (size_t)n, "%sq%u", sep, r.q); sep = " "; }
+        if (n < (int)sizeof(line) - 1 && r.l) { n += snprintf(line + n, sizeof(line) - (size_t)n, "%sl%u", sep, r.l); sep = " "; }
+        if (n < (int)sizeof(line) - 1 && r.nv) { n += snprintf(line + n, sizeof(line) - (size_t)n, "%sn%u", sep, r.nv); sep = " "; }
+        if (n < (int)sizeof(line) - 1 && r.lead != 0xFFFFFFFFu) n += snprintf(line + n, sizeof(line) - (size_t)n, "%slead %u", sep, r.lead);
+        if (n < (int)sizeof(line) - 1) n += snprintf(line + n, sizeof(line) - (size_t)n, ")");
+    }
+    if (other && n > 0 && n < (int)sizeof(line) - 1) n += snprintf(line + n, sizeof(line) - (size_t)n, ", %u more", other);
+    ++waits_logged_;
+    logf("%s", line);
+}
+
+static bool player_art(const std::string& key);
+
+// Every 600 frames: what the textures hold (the drawn lately against what was read and not drawn since: the read-ahead's
+// guesses), and their bytes as the pack stores the pixels against the GPU's sizes of their images (texture_bytes_ counts
+// those; tools/readahead_sim.py counts the pack's).
+void Renderer::room_report() {
+    size_t recent = 0, undrawn = 0, undrawn_warm = 0, undrawn_player = 0, older = 0, raw = 0, gpu = 0;
+    unsigned pages = 0;
+    for (size_t i = 0; i < textures_.size(); ++i) {
+        const Tex& t = textures_[i];
+        if (!t.image || t.key.empty()) continue;
+        ++pages;
+        gpu += t.bytes;
+        raw += t.raw;
+        if (!t.drawn_since_load) {
+            undrawn += t.bytes;
+            if (t.warm) undrawn_warm += t.bytes;
+            else if (player_art(t.key)) undrawn_player += t.bytes;
+        } else if (frame_no_ - t.drawn_frame <= 600) recent += t.bytes;
+        else older += t.bytes;
+    }
+    unsigned free_mb, total_mb;
+    memory_mb(&free_mb, &total_mb);
+    logf("HOST room at frame %u: %u pages, %u MB (%u MB of pixels as the pack stores them): drawn in the last 10 s %u, read and "
+         "not drawn since %u (the warm start's %u, the player's art %u), drawn before that %u; %u MB free", frame_no_, pages,
+         (unsigned)(gpu >> 20), (unsigned)(raw >> 20), (unsigned)(recent >> 20), (unsigned)(undrawn >> 20),
+         (unsigned)(undrawn_warm >> 20), (unsigned)(undrawn_player >> 20), (unsigned)(older >> 20), free_mb);
 }
 
 // A texture the glue expects to draw soon: the pages of an atlas the game loaded (Unity's atlas load
@@ -2126,6 +2223,7 @@ void Renderer::prefetch(int id, bool wanted) {
     // A guess (an atlas the game loaded, a drawn page's siblings) isn't read: in play its reads held up the loader
     // the frames' pages need (a level's own come through fill, under the hourglass).
     if (!wanted) return;
+    if (t) t->asked_frame = frame_no_;
     if (t && hold_feed_) t->scene_kept = true;   // asked for by the scene's load: its stored bytes kept through it
     if (t && t->image && frame_no_ - t->last_used > 3) {
         // Loaded and wanted soon (a sprite near the camera, the clip it plays): kept as if drawn lately,
@@ -2350,6 +2448,7 @@ void Renderer::scene_read_ahead(bool begin) {
     if (begin) {
         scene_begin_frame_ = frame_no_;
         scene_report_due_ = true;
+        waits_logged_ = 0;
         // the scene before's pages are no longer kept for it (least recently used go first as the new one fills)
         for (size_t i = 0; i < textures_.size(); ++i) textures_[i].scene_kept = false;
         fill_asked_ = fill_kept_ = fill_dropped_ = 0;
@@ -2844,6 +2943,7 @@ void Renderer::frame(const ch360_frame* f) {
         }
     }
     finish_waits();
+    if (frame_no_ % 600 == 300) room_report();
     double t1 = now_ms();
     Frame& fr = frames_[frame_];
     g_stage = "vk: waiting for the frame's fence";

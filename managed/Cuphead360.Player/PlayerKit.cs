@@ -25,6 +25,47 @@ namespace Cuphead360.Player
         static bool looked;
         static readonly bool trace = Environment.GetEnvironmentVariable("CH360_TRACE_KIT") == "1";
 
+        /// <summary>A player's super, read ahead again while their meter is full (Watch).</summary>
+        sealed class SuperAsk { public object Stats; public UnityEngine.Object Prefab, Other; public bool Logged; }
+        static readonly System.Collections.Generic.List<SuperAsk> supers = new System.Collections.Generic.List<SuperAsk>();
+        static string supersScene;
+        static bool watchFailed;
+        /// <summary>
+        /// CH360_SUPER_AHEAD_CARDS: Watch asks for the super once the meter has this many cards less than full (0: full,
+        /// the default; -1: never).
+        /// </summary>
+        static readonly int superCards = int.TryParse(Environment.GetEnvironmentVariable("CH360_SUPER_AHEAD_CARDS"), out int c) ? c : 0;
+
+        /// <summary>
+        /// In play, a few times a second: the super of each player whose meter is full asked for again (the game starts
+        /// it at the press with a full meter: LevelPlayerWeaponManager's HandleWeaponSuper, PlanePlayerWeaponManager's).
+        /// Read at the hold only, its pages were the first to go in a tight fight: the Devil's first ghost super, 69 s
+        /// in, waited for its pages (simulated: 106 ms and four frames over 60), and Esther's plane super's 13 MB were
+        /// read again with no lead. Asked while the meter is full, they're in (and kept) by the press.
+        /// </summary>
+        public static void Watch()
+        {
+            if (supers.Count == 0 || superCards < 0 || watchFailed) return;
+            if (Cuphead360.Engine.Scenes.Active?.Name != supersScene) { supers.Clear(); return; }
+            try
+            {
+                foreach (var s in supers)
+                {
+                    if (s.Stats is UnityEngine.Object o && o == null) continue;
+                    float meter = Member(s.Stats, "SuperMeter") is float m ? m : 0f, max = Member(s.Stats, "SuperMeterMax") is float x ? x : 0f;
+                    if (max <= 0f || meter < max - 10f * superCards - 0.01f) continue;
+                    int n = Cuphead360.Engine.RenderList.AheadHierarchy(s.Prefab, s.Other);
+                    if (trace && !s.Logged) Console.WriteLine($"PLAYER kit: {s.Prefab?.name} read ahead at a full meter: {n} sprites and clips");
+                    s.Logged = true;
+                }
+            }
+            catch (Exception e)
+            {
+                watchFailed = true;
+                Console.WriteLine("PLAYER kit super watch: " + e.GetType().Name + ": " + e.Message);
+            }
+        }
+
         static Type GameType(string name)
         {
             foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
@@ -80,6 +121,8 @@ namespace Cuphead360.Player
                 playerManager = GameType("PlayerManager");
             }
             int n = 0;
+            supers.Clear();
+            supersScene = Cuphead360.Engine.Scenes.Active?.Name;
             try
             {
                 if (levelManager != null)
@@ -96,10 +139,10 @@ namespace Cuphead360.Player
                             }
                         // the super the loadout has: LevelPlayerWeaponManager.superPrefabs.GetPrefab(player.stats.Loadout.super),
                         // without the other character's frames (AbstractPlayerSuper.Create)
-                        var supers = Member(m, "superPrefabs");
+                        var superPrefabs = Member(m, "superPrefabs");
                         var super = Member(loadout, "super");
-                        var get = supers?.GetType().GetMethod("GetPrefab", Any);
-                        if (get != null && super != null && get.Invoke(supers, new[] { super }) is UnityEngine.Object prefab)
+                        var get = superPrefabs?.GetType().GetMethod("GetPrefab", Any);
+                        if (get != null && super != null && get.Invoke(superPrefabs, new[] { super }) is UnityEngine.Object prefab)
                         {
                             UnityEngine.Object other = null;
                             if (!(Member(prefab, "isChaliceSuper") is bool chalice && chalice))
@@ -112,6 +155,8 @@ namespace Cuphead360.Player
                             int s = Cuphead360.Engine.RenderList.AheadHierarchy(prefab, other);
                             if (trace) Console.WriteLine($"PLAYER kit: super {prefab.name}: {s} sprites and clips (left out: {other?.name ?? "nothing"})");
                             n += s;
+                            if (Member(loadout, "charm")?.ToString() != "charm_EX")   // the EX charm takes the super's place
+                                supers.Add(new SuperAsk { Stats = Member(player, "stats"), Prefab = prefab, Other = other });
                         }
                     }
                 if (planeManager != null)
@@ -138,6 +183,8 @@ namespace Cuphead360.Player
                             int s = Cuphead360.Engine.RenderList.AheadHierarchy(super, other);
                             if (trace) Console.WriteLine($"PLAYER kit: plane super {super.name}: {s} sprites and clips (left out: {other?.name ?? "nothing"})");
                             n += s;
+                            if (Member(Member(Member(player, "stats"), "Loadout"), "charm")?.ToString() != "charm_EX")
+                                supers.Add(new SuperAsk { Stats = Member(player, "stats"), Prefab = super, Other = other });
                         }
                     }
             }
