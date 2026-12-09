@@ -69,6 +69,10 @@ cp "$OUT/cmake/cuphead360.xex" "$OUT/$NAME"
 DST="$ROOT/work/console/xsdk"
 mkdir -p "$DST/licenses"
 cp "$OUT/$NAME" "$DST/$NAME"
+# The link map, one per XEX (named by its CRC as zlib counts it): a FAULT line's addresses are named from it.
+CRC=$(python3 -c 'import sys, zlib; print("%08x" % zlib.crc32(open(sys.argv[1], "rb").read()))' "$OUT/$NAME")
+mkdir -p "$ROOT/work/maps"
+cp "$OUT/cmake/cuphead360.map" "$ROOT/work/maps/$CRC.map"
 # The module's data segments, which the XEX reads from GameData at start (the C stage's file: this build's).
 [ ! -f "$PLAYER/PLAYER.DAT" ] || cp "$PLAYER/PLAYER.DAT" "$DST/$DAT"
 cp "$XSDK/LICENSE" "$DST/licenses/xsdk.txt"

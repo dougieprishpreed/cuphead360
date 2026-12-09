@@ -35,6 +35,7 @@
 #include <vulkan4xenon.h>
 #include <xsdk/audio.h>
 #include <xsdk/kernel.h>
+#include <xsdk/log.h>
 #include <xsdk/present.h>
 #include <xsdk/thread.h>
 
@@ -108,7 +109,7 @@ void flush_log(bool sync = false) {
     if (g_log_file) {
         fwrite(lines.data(), 1, lines.size(), g_log_file);
         fflush(g_log_file);
-        // On the drive even if the console freezes next (no fault handler).
+        // On the drive even if the console freezes next (a hang; a CPU fault ends the title: fault_handler).
         if (sync) fsync(fileno(g_log_file));
     }
 }
@@ -243,6 +244,105 @@ void memory_mb(unsigned* free_mb, unsigned* total_mb) {
     }
     *free_mb = (unsigned)(((unsigned long long)st.title.available_pages * 4096) >> 20);
     *total_mb = (unsigned)(((unsigned long long)st.total_physical_pages * 4096) >> 20);
+}
+
+// ------------------------------------------------------------ CPU faults
+
+// xsdk catches no CPU fault: a store through a null pointer went back to the dashboard, any other fault froze the
+// console (the power button) and the log just stopped, as the thirty-seventh and fifty-second runs' did at a map's
+// load. As forever360 (console-verified), isaac360, crab360 and spire360 do: RtlSetVectoredExceptionHandler (xboxkrnl
+// ordinal 0x36D), given the handler as both arguments, has the kernel call it on the faulting thread with its first
+// argument pointing to { record, context }: the record is Windows' EXCEPTION_RECORD, the context holds IAR at 0x08,
+// LR at 0x0C and r0-r31 as doublewords from 0x18. Only a fault in the title's own code is taken (the kernel and XAM
+// raise and take exceptions of their own, and ending the title inside a kernel call can stop the console): one
+// report, with what each thread was doing, to cuphead360.txt (after the lines queued so far, when no thread holds
+// their lock) and xsdk's default.log, then back to the dashboard. Integer formats only (newlib's float formatting
+// allocates). The build's link map names the addresses (console/xsdk/build.sh keeps one per XEX in work/maps).
+volatile unsigned g_in_fault = 0;
+char g_fault_text[4096];
+size_t g_fault_len = 0;
+
+unsigned fault_rd32(unsigned a) { return *(volatile const unsigned*)(uintptr_t)a; }
+unsigned fault_gpr(unsigned ctx, unsigned r) { return fault_rd32(ctx + 0x18 + 8 * r + 4); }
+bool fault_code(unsigned code) {
+    switch (code) {
+    case 0xC0000005u: case 0xC000001Du: case 0xC0000096u: case 0x80000002u: case 0x80000001u:
+    case 0xC0000094u: case 0xC0000095u: case 0xC00000FDu: case 0xC0000025u: case 0xC0000026u:
+        return true;
+    default:
+        return code >= 0xC000008Cu && code <= 0xC0000093u;   // floating point
+    }
+}
+bool title_code(unsigned iar) { return iar < 0x80000000u || iar >= 0x82000000u; }
+
+void fault_line(const char* fmt, ...) {
+    char buf[480];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf) - 1, fmt, ap);
+    va_end(ap);
+    buf[sizeof(buf) - 1] = 0;
+    xsdk_log_write("%s", buf);
+    size_t n = strlen(buf);
+    if (g_fault_len + n + 1 < sizeof(g_fault_text)) {
+        memcpy(g_fault_text + g_fault_len, buf, n);
+        g_fault_len += n;
+        g_fault_text[g_fault_len++] = '\n';
+    }
+}
+
+int32_t fault_handler(uint32_t first, uint32_t, uint32_t, uint32_t) {
+    const unsigned rec = fault_rd32(first), ctx = fault_rd32(first + 4);
+    const unsigned code = fault_rd32(rec), nparams = fault_rd32(rec + 16);
+    const unsigned p0 = nparams > 0 ? fault_rd32(rec + 20) : 0, p1 = nparams > 1 ? fault_rd32(rec + 24) : 0;
+    const unsigned iar = fault_rd32(ctx + 0x08), lr = fault_rd32(ctx + 0x0C);
+    if (!fault_code(code) || !title_code(iar)) return 0;                    // theirs: searched on
+    if (__atomic_exchange_n(&g_in_fault, 1u, __ATOMIC_ACQUIRE)) return 0;   // one report
+    fault_line("FAULT: code %08X at %08X, lr %08X; %s %08X; hardware thread %u, frame %u", code, iar, lr,
+               code == 0xC0000005u ? (p0 ? "a write to" : "a read of") : "parameter", nparams > 1 ? p1 : p0,
+               (unsigned)xsdk_thread_hardware_thread(), g_frames_seen);
+    fault_line("FAULT: game thread: %.80s; replay thread: %.80s; texture loader: %.79s; clip reader: %.80s",
+               (const char*)g_stage, (const char*)g_replay_stage, g_texload_what, (const char*)ch360_clip_reader_stage);
+    fault_line("FAULT: r1 %08X r3 %08X r4 %08X r5 %08X r6 %08X r7 %08X r8 %08X r9 %08X r10 %08X r11 %08X",
+               fault_gpr(ctx, 1), fault_gpr(ctx, 3), fault_gpr(ctx, 4), fault_gpr(ctx, 5), fault_gpr(ctx, 6),
+               fault_gpr(ctx, 7), fault_gpr(ctx, 8), fault_gpr(ctx, 9), fault_gpr(ctx, 10), fault_gpr(ctx, 11));
+    // the back chain: each stwu keeps the caller's frame at 0, and a frame's LR save word is at 4 of its caller's
+    unsigned frame = fault_gpr(ctx, 1);
+    for (int i = 0; i < 12 && frame >= 0x00070000u && frame < 0x7FFF0000u && !(frame & 3); ++i) {
+        unsigned next = fault_rd32(frame);
+        if (next <= frame || next - frame > 0x40000u || next >= 0x7FFF0000u) break;
+        fault_line("FAULT: frame %08X returns to %08X", next, fault_rd32(next + 4));
+        frame = next;
+    }
+    fault_line("FAULT: ending the title (this build's link map in work/maps names the addresses)");
+    // A handle of its own: the log thread's may be mid-write on another thread.
+    FILE* f = fopen(CH360_LOG_PATH, "ab");
+    if (f) {
+        if (pthread_mutex_trylock(&g_log_lock) == 0) {
+            if (!g_log_queue.empty()) fwrite(g_log_queue.data(), 1, g_log_queue.size(), f);
+            pthread_mutex_unlock(&g_log_lock);
+        }
+        fwrite(g_fault_text, 1, g_fault_len, f);
+        fflush(f);
+        fsync(fileno(f));
+        fclose(f);
+    }
+    xsdk_log_close();   // default.log's lines reach the drive before the title ends
+    XamLoaderTerminateTitle();
+    return 0;
+}
+
+void install_fault_handler() {
+    HANDLE kernel = 0;
+    void* set = 0;
+    const uint32_t err = XexGetModuleHandle("xboxkrnl.exe", &kernel);
+    if (err != 0 || XexGetProcedureAddress(kernel, 0x36D, &set) < 0 || !set) {
+        logf("fault: no RtlSetVectoredExceptionHandler (0x%08X): faults stay silent", (unsigned)err);
+        return;
+    }
+    typedef uint32_t (*SetHandler)(uint32_t first, uint32_t handler);
+    const uint32_t h = (uint32_t)(uintptr_t)fault_handler;
+    ((SetHandler)set)(h, h);
 }
 
 // ------------------------------------------------------------ renderer
@@ -579,11 +679,12 @@ struct Tex {
     unsigned asked_frame;    // the last frame the read-ahead asked for it (prefetch): the lead a wait had (TEXWAIT lines)
     unsigned drawn_frame;    // the last frame that drew it (last_used also counts asks and its load)
     unsigned raw;            // its pixels' bytes as stored in the pack (bytes: the GPU's size of its image)
+    unsigned upload_batch;   // the upload command buffer its last copy went into (Renderer::upload_pending)
     Tex() : image(VK_NULL_HANDLE), mem(VK_NULL_HANDLE), view(VK_NULL_HANDLE), set(VK_NULL_HANDLE), w(0), h(0),
             format(VK_FORMAT_UNDEFINED), bytes(0), last_used(0), retry_at(0), failed(false), pinned(false), loading(false), prefetching(false),
             pre_wanted(false), unused_pre(false), soft_wanted(false), evicted(false), reloads(0), stored(NULL), stored_n(0), stored_used(0),
             scene_kept(false), waited_frame(0), first_wanted(false), without_logged(false), drawn_since_load(false),
-            evicted_drawn(false), warm(false), warm_rank(0), warm_gen(0), asked_frame(0), drawn_frame(0), raw(0) {}
+            evicted_drawn(false), warm(false), warm_rank(0), warm_gen(0), asked_frame(0), drawn_frame(0), raw(0), upload_batch(0) {}
 };
 static unsigned long long give_way(const Tex& t, unsigned when);
 
@@ -812,6 +913,20 @@ private:
     Tex white_;
     size_t texture_bytes_;
     bool upload_open_;
+    // The upload command buffer being recorded (counted up as flush_uploads runs one): a texture whose copy is in it
+    // isn't let go until it has run. vulkan4xenon replays a copy at the submit, through the image as recorded; a page
+    // read and copied early in a frame's loads, then let go for a later one's room (a fresh page counts as not drawn
+    // for long), had its texels written into memory already given back. The fifty-second run froze the console in
+    // "vk: uploading textures" at a map's load with 34 MB free.
+    unsigned upload_batch_;
+    unsigned kept_pending_;   // pages kept that way (HOST room lines)
+    bool upload_pending(const Tex& t) const { return upload_open_ && t.upload_batch == upload_batch_; }
+    // Last in a release's test of a page it could let go: kept (and counted) while its copy waits.
+    bool held_for_upload(const Tex& t) {
+        if (!upload_pending(t)) return false;
+        ++kept_pending_;
+        return true;
+    }
     VkBuffer ring_buf_;
     VkDeviceMemory ring_mem_;
     unsigned char* ring_map_;
@@ -897,6 +1012,8 @@ bool Renderer::init() {
     frame_no_ = 0;
     texture_bytes_ = 0;
     upload_open_ = false;
+    upload_batch_ = 1;   // a Tex starts at 0: never pending
+    kept_pending_ = 0;
     overflow_logged_ = false;
     ring_drops = 0;
     loads_logged_ = 0;
@@ -1509,6 +1626,13 @@ bool Renderer::make_image(Tex& t, VkFormat format, int w, int h, VkImageUsageFla
         size_t want = (size_t)(need_mb - free_mb) << 20;
         release_unused(want);
         memory_mb(&free_mb, &total_mb);
+        // Pages read earlier in this frame's loads wait for their copies (upload_pending): run those, and they may go
+        // too (before, they went with the copies still to run).
+        if (free_mb < need_mb && upload_open_) {
+            flush_uploads();
+            release_unused((size_t)(need_mb - free_mb) << 20);
+            memory_mb(&free_mb, &total_mb);
+        }
     }
     VkResult r = VK_ERROR_OUT_OF_DEVICE_MEMORY;
     if (free_mb >= need_mb) {
@@ -1605,6 +1729,7 @@ void Renderer::flush_uploads() {
     vkWaitForFences(dev_, 1, &upload_fence_, VK_TRUE, ~(uint64_t)0);
     vkResetFences(dev_, 1, &upload_fence_);
     upload_open_ = false;
+    ++upload_batch_;   // its copies have run: their textures may go
     for (size_t i = 0; i < staging_.size(); ++i) {
         vkDestroyBuffer(dev_, staging_[i].first, NULL);
         vkFreeMemory(dev_, staging_[i].second, NULL);
@@ -1647,6 +1772,7 @@ void Renderer::record_copy(Tex& t, VkBuffer buf, VkDeviceSize off) {
         vkBeginCommandBuffer(upload_cmd_, &bi);
         upload_open_ = true;
     }
+    t.upload_batch = upload_batch_;
     VkImageMemoryBarrier bar;
     memset(&bar, 0, sizeof(bar));
     bar.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
@@ -2208,9 +2334,10 @@ void Renderer::room_report() {
     unsigned free_mb, total_mb;
     memory_mb(&free_mb, &total_mb);
     logf("HOST room at frame %u: %u pages, %u MB (%u MB of pixels as the pack stores them): drawn in the last 10 s %u, read and "
-         "not drawn since %u (the warm start's %u, the player's art %u), drawn before that %u; %u MB free", frame_no_, pages,
+         "not drawn since %u (the warm start's %u, the player's art %u), drawn before that %u; %u MB free; pages kept from "
+         "being let go while their copies waited to run: %u so far", frame_no_, pages,
          (unsigned)(gpu >> 20), (unsigned)(raw >> 20), (unsigned)(recent >> 20), (unsigned)(undrawn >> 20),
-         (unsigned)(undrawn_warm >> 20), (unsigned)(undrawn_player >> 20), (unsigned)(older >> 20), free_mb);
+         (unsigned)(undrawn_warm >> 20), (unsigned)(undrawn_player >> 20), (unsigned)(older >> 20), free_mb, kept_pending_);
 }
 
 // A texture the glue expects to draw soon: the pages of an atlas the game loaded (Unity's atlas load
@@ -2362,7 +2489,7 @@ size_t Renderer::release_for_warm(size_t want) {
         const Tex& t = textures_[i];
         unsigned credit = (t.reloads < RELOAD_CAP ? t.reloads : RELOAD_CAP) * RELOAD_CREDIT;
         if (t.image && !t.key.empty() && !t.pinned && t.warm_gen != warm_gen_ && t.last_used + AHEAD_AGE + credit < scene_begin_frame_
-            && !(t.first_wanted && frame_no_ <= first_until_))
+            && !(t.first_wanted && frame_no_ <= first_until_) && !held_for_upload(t))
             order.push_back(std::make_pair(give_way(t, t.last_used + credit) + (player_art(t.key) ? (1ull << 40) : 0), i));
     }
     std::sort(order.begin(), order.end());
@@ -2385,7 +2512,7 @@ size_t Renderer::release_for_first(size_t want) {
     std::vector<std::pair<unsigned long long, size_t> > order;
     for (size_t i = 0; i < textures_.size(); ++i) {
         const Tex& t = textures_[i];
-        if (t.image && !t.key.empty() && !t.pinned && !t.first_wanted && frame_no_ - t.last_used > 3)
+        if (t.image && !t.key.empty() && !t.pinned && !t.first_wanted && frame_no_ - t.last_used > 3 && !held_for_upload(t))
             order.push_back(std::make_pair(give_way(t, t.last_used), i));
     }
     std::sort(order.begin(), order.end());
@@ -2814,7 +2941,8 @@ size_t Renderer::release_unused(size_t want) {
     // run: they were the ones about to be drawn (within reach of the view, asked again every 30 game frames), and
     // each frame's own load let them go, to be read again moments later.
     for (size_t i = 0; i < textures_.size(); ++i)
-        if (textures_[i].image && !textures_[i].key.empty() && !textures_[i].pinned && frame_no_ - textures_[i].last_used > 2) {
+        if (textures_[i].image && !textures_[i].key.empty() && !textures_[i].pinned && frame_no_ - textures_[i].last_used > 2
+            && !held_for_upload(textures_[i])) {
             const Tex& t = textures_[i];
             unsigned credit = (t.reloads < RELOAD_CAP ? t.reloads : RELOAD_CAP) * RELOAD_CREDIT;
             order.push_back(std::make_pair(give_way(t, t.last_used + credit), i));
@@ -2842,7 +2970,8 @@ size_t Renderer::release_aged(size_t want, unsigned age) {
         // the scene's first seconds' pages not drawn yet stay through its first FIRST_FRAMES frames (Renderer::first);
         // the warm start's not drawn yet give way at any age
         if (t.image && !t.key.empty() && !t.pinned && frame_no_ - t.last_used > 2
-            && (t.warm || frame_no_ - t.last_used > age + credit) && !(t.first_wanted && frame_no_ <= first_until_))
+            && (t.warm || frame_no_ - t.last_used > age + credit) && !(t.first_wanted && frame_no_ <= first_until_)
+            && !held_for_upload(t))
             order.push_back(std::make_pair(give_way(t, t.last_used + credit), i));
     }
     std::sort(order.begin(), order.end());
@@ -2864,7 +2993,7 @@ void Renderer::evict() {
     for (unsigned age = 600; age >= 30 && texture_bytes_ > TEXTURE_BUDGET * 7 / 8; age /= 2)
         for (size_t i = 0; i < textures_.size() && texture_bytes_ > TEXTURE_BUDGET * 7 / 8; ++i) {
             Tex& t = textures_[i];
-            if (t.image && !t.key.empty() && !t.pinned && (t.warm || frame_no_ - t.last_used > age)) {
+            if (t.image && !t.key.empty() && !t.pinned && (t.warm || frame_no_ - t.last_used > age) && !held_for_upload(t)) {
                 t.evicted_drawn = t.drawn_since_load;
                 destroy(t, false);
                 t.evicted = true;
@@ -2967,6 +3096,8 @@ void Renderer::frame(const ch360_frame* f) {
         }
     }
     fr.query_count = 0;
+    // The frame's uploads run before what it let go is freed: a copy into a texture let go since may be among them.
+    flush_uploads();
     for (size_t i = 0; i < fr.dead.size(); ++i) {
         if (fr.dead[i].fb) vkDestroyFramebuffer(dev_, fr.dead[i].fb, NULL);
         if (fr.dead[i].set) vkFreeDescriptorSets(dev_, desc_pool_, 1, &fr.dead[i].set);
@@ -2976,7 +3107,6 @@ void Renderer::frame(const ch360_frame* f) {
     }
     fr.dead.clear();
     free_targets();
-    flush_uploads();
     double t3 = now_ms();
 
     uint32_t image = 0;
@@ -4316,6 +4446,7 @@ int main() {
     FILE* fresh = fopen(CH360_LOG_PATH, "wb");
     if (fresh) fclose(fresh);
     logf("Cuphead360 (xSDK) %s", CH360_GIT_COMMIT);
+    install_fault_handler();
     {
 #ifdef CH360_TEST64
         FILE* q = NULL;   // the test build logs whatever nolog.txt says
