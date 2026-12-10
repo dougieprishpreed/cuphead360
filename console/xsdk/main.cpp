@@ -82,6 +82,19 @@ volatile double g_io_ms = 0;
 
 volatile size_t g_texture_bytes = 0;   // the renderer's, for the heartbeat
 volatile bool g_log_loading = false;    // the last frame the game drew was the loading screen (record_loading)
+// loadtrace.txt beside the XEX: while a load or a stall is on, the log reaches the drive every 100 ms with a TRACE line
+// each time (every thread's stage and progress, the last file the game opened, memory). The fifty-second and
+// fifty-third runs froze the console at the same point of a map's load, and the last two seconds of lines (synced
+// every 2 s) never reached the drive.
+bool g_load_trace = false;
+char g_last_open[72] = "";   // the last file the game's runtime opened (TRACE and WATCHDOG lines)
+void trace_line(unsigned ms);
+// Each thread's progress, for the watchdog and the TRACE lines: frames the renderer began (the game's and the replay
+// thread's), the log thread's ticks and what it is doing, the texture loader's finished jobs, the audio thread's turns.
+volatile unsigned g_screen_frames = 0, g_log_ticks = 0, g_texload_done = 0, g_audio_ticks = 0;
+volatile const char* g_log_stage = "starting";
+volatile unsigned g_low_free_mb = ~0u;   // the least free memory since the last heartbeat (the watchdog samples it)
+volatile bool g_quitting = false;        // Back + Start, or the player's end: frames stop on purpose
 unsigned g_log_dropped = 0;             // lines left out past LOG_QUEUE_MAX
 // Lines queued at most: past it they are left out (counted) rather than written during play.
 const size_t LOG_QUEUE_MAX = 4u << 20;
@@ -139,26 +152,44 @@ extern "C" void srt_get_stats(void* out);
 // nothing. Every 2 s for the first two minutes, then every 10 s, it logs a heartbeat: the frame count and
 // where the guest thread is, so a stall shows its place, and a log that simply ends means the whole
 // console froze.
+// loadtrace.txt's line (g_load_trace): every thread's place and progress, memory and the last file opened.
+void trace_line(unsigned ms) {
+    unsigned free_mb, total_mb;
+    memory_mb(&free_mb, &total_mb);
+    logf("TRACE %u ms: frame %u, drawn %u; game: %s; replay: %s; loader: %s (%u done); clip reader: %s; audio %u; "
+         "%u MB free, player %u MB, textures %u MB; last opened %s",
+         ms, g_frames_seen, g_screen_frames, (const char*)g_stage, (const char*)g_replay_stage, g_texload_what, g_texload_done,
+         (const char*)ch360_clip_reader_stage, g_audio_ticks, free_mb, ch360_memory_kb() / 1024,
+         (unsigned)(g_texture_bytes >> 20), g_last_open);
+}
+
 void* log_writer(void*) {
     xsdk_thread_move(5);
     double start = now_ms(), frame_at = start, synced_at = start;
     unsigned frames_at = 0;
     for (unsigned tick = 1;; ++tick) {
         struct timespec ts = { 0, 100000000 };
+        g_log_stage = "sleeping";
         nanosleep(&ts, NULL);
+        ++g_log_ticks;
         unsigned s = (unsigned)((now_ms() - start) / 1000.0);
         bool beat = tick % (s < 120 ? 20 : 100) == 0;
         // The player's output during a long frame (otherwise drained at the next frame).
+        g_log_stage = "draining the player's output";
         if (g_player_started) ch360_drain_output();
+        g_log_stage = "the 600 frames' report";
         if (g_report_due) host_report();
+        g_log_stage = "the heartbeat";
         if (beat) {
             struct { unsigned long long memory, capacity, stdout_bytes, wasi_calls; } st;
             srt_get_stats(&st);
             unsigned free_mb, total_mb;
             memory_mb(&free_mb, &total_mb);
-            logf("alive %u s: frame %u, %s; %u MB free, player %u MB, textures %u MB; wasi calls %u; files: %u opens, %u reads, "
-                 "%u MB in %u ms, %u seeks; replay: %s; texture loader: %s; clip reader: %s",
-                 s, g_frames_seen, (const char*)g_stage, free_mb, ch360_memory_kb() / 1024, (unsigned)(g_texture_bytes >> 20),
+            unsigned low = g_low_free_mb < free_mb ? g_low_free_mb : free_mb;
+            g_low_free_mb = free_mb;
+            logf("alive %u s: frame %u, %s; %u MB free (at least %u since the last), player %u MB, textures %u MB; wasi calls %u; "
+                 "files: %u opens, %u reads, %u MB in %u ms, %u seeks; replay: %s; texture loader: %s; clip reader: %s",
+                 s, g_frames_seen, (const char*)g_stage, free_mb, low, ch360_memory_kb() / 1024, (unsigned)(g_texture_bytes >> 20),
                  (unsigned)st.wasi_calls, g_io_opens, g_io_reads, (unsigned)(g_io_bytes >> 20), (unsigned)g_io_ms, g_io_seeks,
                  (const char*)g_replay_stage, g_texload_what, (const char*)ch360_clip_reader_stage);
         }
@@ -180,6 +211,7 @@ void* log_writer(void*) {
         // No frame for 2 s: where every thread is, every 2 s until frames come again (the thirty-seventh run
         // locked up on the way to the map and its log ended with nothing after the load's start).
         bool stalled = now - frame_at > 2000;
+        g_log_stage = "a STALL line";
         if (tick % 20 == 0 && stalled) {
             unsigned free_mb, total_mb;
             memory_mb(&free_mb, &total_mb);
@@ -190,11 +222,14 @@ void* log_writer(void*) {
                  (const char*)g_replay_stage, g_texload_what, (const char*)ch360_clip_reader_stage, gpu_free ? "free" : "held",
                  free_mb);
         }
-        if (tick % 20 == 0 && idle) {
+        g_log_stage = "a TRACE line";
+        if (g_load_trace && idle) trace_line((unsigned)(now - start));
+        if ((tick % 20 == 0 || g_load_trace) && idle) {
             // Synced every 2 s while loading or stalled: written but not synced, the lines before a lock-up were lost
-            // with the power (30 s between syncs before); in play nothing is written.
-            bool sync = now - synced_at > ((stalled || g_log_loading) ? 1900 : 30000);
+            // with the power (30 s between syncs before); in play nothing is written. With loadtrace.txt, every 100 ms.
+            bool sync = g_load_trace || now - synced_at > ((stalled || g_log_loading) ? 1900 : 30000);
             if (sync) synced_at = now;
+            g_log_stage = sync ? "writing and syncing the log" : "writing the log";
             flush_log(sync);
         }
     }
@@ -315,6 +350,9 @@ int32_t fault_handler(uint32_t first, uint32_t, uint32_t, uint32_t) {
         frame = next;
     }
     fault_line("FAULT: ending the title (this build's link map in work/maps names the addresses)");
+    // default.log's lines reach the drive first: the copy below allocates (fopen), and a fault in the heap's own code,
+    // or another thread stuck holding its lock, would stop it there, with every line still in the drive's cache.
+    xsdk_log_close();
     // A handle of its own: the log thread's may be mid-write on another thread.
     FILE* f = fopen(CH360_LOG_PATH, "ab");
     if (f) {
@@ -327,9 +365,72 @@ int32_t fault_handler(uint32_t first, uint32_t, uint32_t, uint32_t) {
         fsync(fileno(f));
         fclose(f);
     }
-    xsdk_log_close();   // default.log's lines reach the drive before the title ends
     XamLoaderTerminateTitle();
     return 0;
+}
+
+// ------------------------------------------------------------ the watchdog
+
+// The fifty-second and fifty-third runs froze at the same point (a fresh boot, Inkwell Hell's map to the third
+// island's, its pages read ahead with textures near 225 MB): the picture stopped, the power button; the log stopped
+// with it (no STALL line, so the log thread stopped too) and no FAULT line. A thread on hardware thread 1, which
+// nothing else uses, watches the frames the renderer begins (the game's and the replay thread's, which keeps the
+// loading screen moving through every hold-up). None for WATCHDOG_MS past the boot and it writes where every thread
+// is straight to default.log (xsdk_log_write: NtWriteFile under the log's own lock, no newlib heap, which a stuck
+// thread may hold), then cuphead360.txt's lines not yet written when their lock is free, closes the log (its lines
+// reach the drive) and ends the title: back to the dashboard. No WATCHDOG lines after a freeze means the console
+// itself stopped (the kernel or the drive), not the title's threads. It also samples free memory every 200 ms for
+// the heartbeat's least since the last. 30 s: the longest picture held still in the logged runs (hw38-hw52) was a
+// scene's activation with nothing drawn, 7.2 s (Chess castle, hw44); the replay thread draws through loads' hold-ups.
+const double WATCHDOG_MS = 30000;
+void watchdog_report(unsigned ms) {
+    unsigned free_mb, total_mb;
+    memory_mb(&free_mb, &total_mb);
+    bool gpu_free = pthread_mutex_trylock(&g_gpu_lock) == 0;
+    if (gpu_free) pthread_mutex_unlock(&g_gpu_lock);
+    xsdk_log_write("WATCHDOG: nothing drawn for %u ms (game frame %u, renderer frame %u); ending the title", ms, g_frames_seen,
+                   g_screen_frames);
+    xsdk_log_write("WATCHDOG: game thread: %.80s; replay thread: %.80s; texture loader: %.79s (%u done); clip reader: %.80s",
+                   (const char*)g_stage, (const char*)g_replay_stage, g_texload_what, g_texload_done,
+                   (const char*)ch360_clip_reader_stage);
+    xsdk_log_write("WATCHDOG: log thread: %.60s (tick %u); audio thread turn %u; renderer lock %s; fault %u",
+                   (const char*)g_log_stage, g_log_ticks, g_audio_ticks, gpu_free ? "free" : "held", g_in_fault);
+    xsdk_log_write("WATCHDOG: %u MB free (at least %u since the last heartbeat), player %u MB, textures %u MB; last opened %.71s",
+                   free_mb, g_low_free_mb < free_mb ? g_low_free_mb : free_mb, ch360_memory_kb() / 1024,
+                   (unsigned)(g_texture_bytes >> 20), g_last_open);
+    if (pthread_mutex_trylock(&g_log_lock) == 0) {
+        xsdk_log_write("WATCHDOG: cuphead360.txt's lines not yet written (%u bytes) follow", (unsigned)g_log_queue.size());
+        if (!g_log_queue.empty()) xsdk_log_write_bytes(g_log_queue.data(), g_log_queue.size());
+        pthread_mutex_unlock(&g_log_lock);
+    } else {
+        xsdk_log_write("WATCHDOG: the log's lock is held: cuphead360.txt's last lines stay unwritten");
+    }
+    xsdk_log_close();
+    XamLoaderTerminateTitle();
+}
+
+void* watchdog(void*) {
+    xsdk_thread_move(1);
+    unsigned seen = g_screen_frames;
+    double moved = now_ms();
+    for (;;) {
+        struct timespec ts = { 0, 200000000 };
+        nanosleep(&ts, NULL);
+        double now = now_ms();
+        unsigned free_mb, total_mb;
+        memory_mb(&free_mb, &total_mb);
+        if (free_mb < g_low_free_mb) g_low_free_mb = free_mb;
+        // armed once the title's first 600 frames are past (the boot's loads), never at a quit
+        if (g_screen_frames != seen || g_frames_seen < 600 || g_quitting) {
+            seen = g_screen_frames;
+            moved = now;
+            continue;
+        }
+        if (now - moved >= WATCHDOG_MS) {
+            watchdog_report((unsigned)(now - moved));
+            return NULL;
+        }
+    }
 }
 
 void install_fault_handler() {
@@ -390,6 +491,28 @@ const unsigned MEMORY_FLOOR_MB = 24;
 // drawn lately go only under this, so the 12 MB between the two floors takes the collector's ups and downs in play
 // without a texture let go for them or read into what it gave back for a moment.
 const unsigned PLAYER_FLOOR_MB = 12;
+// Free memory the player never takes (its linear memory's growth, the collector's pages): the kernel's own. A title
+// taking the last of it freezes the 360 hard with nothing logged (cult360's first console runs, which this reserve
+// turned into a logged out of memory); refused here, the growth fails as an out of memory the log reports, with this
+// much left to write it. The fifty-second and fifty-third runs' freezes came at 30-35 MB free two seconds before.
+const unsigned KERNEL_RESERVE_MB = 8;
+// The player's memory asked for past KERNEL_RESERVE_MB: logged and synced to the drive at once (the first time and
+// every 64th refusal after it), and refused.
+static bool reserve_refuses(size_t bytes, const char* what) {
+    unsigned free_mb, total_mb;
+    memory_mb(&free_mb, &total_mb);
+    if (free_mb < g_low_free_mb) g_low_free_mb = free_mb;
+    unsigned need_mb = (unsigned)((bytes + (1u << 20) - 1) >> 20) + KERNEL_RESERVE_MB;
+    if (free_mb >= need_mb) return false;
+    static unsigned refused;
+    if (refused++ % 64 == 0) {
+        logf("memory: OUT OF MEMORY: %s of %u KB refused with %u MB free (the console keeps %u MB); player %u MB, "
+             "textures %u MB, frame %u (%s); %u refused so far", what, (unsigned)(bytes >> 10), free_mb, KERNEL_RESERVE_MB,
+             ch360_memory_kb() / 1024, (unsigned)(g_texture_bytes >> 20), g_frames_seen, (const char*)g_stage, refused);
+        flush_log(true);
+    }
+    return true;
+}
 // Read-ahead makes room from textures not drawn for this many frames (behind the camera, a phase gone by),
 // never from what the screen showed lately; a sprite page is 4 MB at most (tools/cluster_console.py).
 const unsigned AHEAD_AGE = 180;
@@ -636,6 +759,7 @@ void* texture_loader(void*) {
             }
         }
         j->read_ms = now_ms() - t0;
+        ++g_texload_done;
         pthread_mutex_lock(&g_load_lock);
         g_load_out[g_load_out_tail % LOAD_RING] = j;   // never fuller than the in rings: at most LOAD_RING jobs exist
         ++g_load_out_tail;
@@ -3031,6 +3155,7 @@ void Renderer::take_asks() {
 
 void Renderer::frame(const ch360_frame* f) {
     ++frame_no_;
+    g_screen_frames = frame_no_;   // the watchdog's sign the screen moves
     double t0 = now_ms();
     unsigned uploads_at = uploads;   // the loader's textures taken here count as this frame's loads
     take_asks();
@@ -3833,6 +3958,7 @@ void* audio_thread(void*) {
     xsdk_thread_move(4);
     for (;;) {
         float* out = NULL;
+        ++g_audio_ticks;
         if (xsdk_audio_next_frame(0, &out) != 0 || !out) {
             struct timespec ts = { 0, 2000000 };
             nanosleep(&ts, NULL);
@@ -3975,6 +4101,7 @@ extern "C" int ch360_plat_frame_begin(void) {
     g_back_was = back;
     g_held_quit = back && (held & INPUT_GAMEPAD_START) ? g_held_quit + 1 : 0;
     if (g_held_quit > 60) {
+        g_quitting = true;
         logf("Back + Start: quit");
         flush_log();
         return 0;
@@ -4317,6 +4444,10 @@ extern "C" int __wrap_srt_plat_open(const char* path, int flags, void** out) {
     Stage stage("runtime: opening a file");
     if (g_save_thread && save_path(path)) save_drain();   // a save still waiting is on the drive first
     ++g_io_opens;
+    if (path) {
+        size_t n = strlen(path), from = n > sizeof(g_last_open) - 1 ? n - (sizeof(g_last_open) - 1) : 0;
+        snprintf(g_last_open, sizeof(g_last_open), "%s", path + from);
+    }
     double t0 = now_ms();
     int r = __real_srt_plat_open(path, flags, out);
     g_io_ms += now_ms() - t0;
@@ -4376,6 +4507,7 @@ extern "C" int __wrap_srt_plat_commit(void* base, unsigned long long from, unsig
                  (unsigned)(freed >> 10));
         }
     }
+    if (g_renderer && to > from && reserve_refuses((size_t)(to - from), "the player's growth")) return -1;
     int r = __real_srt_plat_commit(base, from, to);
     if (r != 0 && g_renderer) {
         size_t freed = 0;
@@ -4422,6 +4554,16 @@ extern "C" int ch360_plat_memory_commit(void* p, size_t n) {
     for (int tries = 0;; ++tries) {
         void* q = p;
         uint32_t size = (uint32_t)n;
+        if (g_renderer && reserve_refuses(n, "the collector's pages")) {
+            // room from the textures once more first (their lock may have been held a while)
+            size_t freed = 0;
+            if (tries < 3 && gpu_lock_within(1000)) {
+                freed = g_renderer->make_room(n * 2 + (KERNEL_RESERVE_MB << 20));
+                pthread_mutex_unlock(&g_gpu_lock);
+            }
+            if (freed > 0) continue;
+            return -1;
+        }
         if (NT_SUCCESS(NtAllocateVirtualMemory(&q, &size, MEM_COMMIT, PAGE_READWRITE, 0))) {
             ++g_gc_commits;
             return 0;
@@ -4470,6 +4612,14 @@ int main() {
             ch360_verbose = 1;
             logf("profile run (profile.txt): scripts timed, texture and slow-part lines");
         }
+        if ((q = fopen("game:/loadtrace.txt", "rb")) != NULL && !ch360_nolog) {
+            fclose(q);
+            q = NULL;
+            g_load_trace = true;
+            logf("loadtrace.txt: under the loading screen and in a stall, a TRACE line every 100 ms and the log synced "
+                 "with it (the drive's time goes to it: loads take a little longer)");
+        }
+        if (q) fclose(q);
         if ((q = fopen("game:/nofold.txt", "rb")) != NULL) {
             fclose(q);
             ch360_fold_effects = 0;
@@ -4538,6 +4688,8 @@ int main() {
     {
         pthread_t rth;
         pthread_create(&rth, NULL, replay_thread, NULL);
+        pthread_t wth;
+        pthread_create(&wth, NULL, watchdog, NULL);
     }
     if (xsdk_audio_open(0) == 0) {
         g_audio_open = true;
@@ -4555,6 +4707,7 @@ int main() {
     ch360_frame_drain = 0;   // the log thread drains the player's output instead
     g_player_started = true;
     int code = ch360_start(16, 0);
+    g_quitting = true;
     save_drain();
     memory_mb(&f, &t);
     logf("player exit %d after %u frames; memory %u MB free, player %u MB", code, g_frames, f, ch360_memory_kb() / 1024);
