@@ -37,6 +37,14 @@ namespace Cuphead360.Player
         static readonly int superCards = int.TryParse(Environment.GetEnvironmentVariable("CH360_SUPER_AHEAD_CARDS"), out int c) ? c : 0;
 
         /// <summary>
+        /// CH360_SUPER_AT_HOLD=1: the super read at a level's hold too, as before the fifty-fourth run's build. Off: its
+        /// pages (the ghost super's 30 MB with its intro's effects) sat undrawn through a level's first minute and outlasted
+        /// the warm start's (an undrawn warm page gives way first): Saltbaker's first attacks waited for pages read under
+        /// the hold and let go before they came. Watch reads it when the meter is full, as it did already.
+        /// </summary>
+        static readonly bool superAtHold = Environment.GetEnvironmentVariable("CH360_SUPER_AT_HOLD") == "1";
+
+        /// <summary>
         /// In play, a few times a second: the super of each player whose meter is full asked for again (the game starts
         /// it at the press with a full meter: LevelPlayerWeaponManager's HandleWeaponSuper, PlanePlayerWeaponManager's).
         /// Read at the hold only, its pages were the first to go in a tight fight: the Devil's first ghost super, 69 s
@@ -45,6 +53,7 @@ namespace Cuphead360.Player
         /// </summary>
         public static void Watch()
         {
+            RefreshSkips();
             if (supers.Count == 0 || superCards < 0 || watchFailed) return;
             if (Cuphead360.Engine.Scenes.Active?.Name != supersScene) { supers.Clear(); return; }
             try
@@ -63,6 +72,74 @@ namespace Cuphead360.Player
             {
                 watchFailed = true;
                 Console.WriteLine("PLAYER kit super watch: " + e.GetType().Name + ": " + e.Message);
+            }
+        }
+
+        /// <summary>
+        /// The player's animator drives three children together, Cuphead, Mugman and Ms. Chalice
+        /// (LevelPlayerAnimationController's GameObjects, PlanePlayerAnimationController's Transforms), and the game switches
+        /// one on. Its read-ahead asked for all three's frames: in a PC trace of Saltbaker with Cuphead, 10 MB of Mugman's
+        /// and Ms. Chalice's pages at every level's hold, never drawn, and the console's level starts held 68 MB of the
+        /// player's art (the fifty-fourth run). Each such animator is found at its first read-ahead (RenderList.FirstAheadOf)
+        /// and told which children are off (RenderList.SkipInactiveParts), again under a level's hold and with Watch
+        /// (Ms. Chalice's charm switches her on as a level starts).
+        /// </summary>
+        sealed class SkipParts { public Cuphead360.Engine.NAnimator Animator; public UnityEngine.Object[] Parts; }
+        static readonly System.Collections.Generic.List<SkipParts> skips = new System.Collections.Generic.List<SkipParts>();
+        static Type levelAnim, planeAnim;
+        static bool animLooked, skipFailed;
+
+        public static void FirstAhead(Cuphead360.Engine.NAnimator a)
+        {
+            if (skipFailed || a?.GameObject == null) return;
+            try
+            {
+                if (!animLooked)
+                {
+                    animLooked = true;
+                    levelAnim = GameType("LevelPlayerAnimationController");
+                    planeAnim = GameType("PlanePlayerAnimationController");
+                }
+                if (levelAnim == null && planeAnim == null) return;
+                foreach (var c in a.GameObject.Components)
+                {
+                    var m = c.Managed;
+                    if (m == null) continue;
+                    var t = m.GetType();
+                    if (t != levelAnim && t != planeAnim) continue;
+                    var parts = new UnityEngine.Object[] {
+                        Member(m, "cuphead") as UnityEngine.Object, Member(m, "mugman") as UnityEngine.Object, Member(m, "chalice") as UnityEngine.Object };
+                    skips.RemoveAll(s => s.Animator == null || s.Animator.Destroyed || s.Animator == a);
+                    skips.Add(new SkipParts { Animator = a, Parts = parts });
+                    Cuphead360.Engine.RenderList.SkipInactiveParts(a, parts);
+                    if (trace) Console.WriteLine($"PLAYER kit: {t.Name} on {a.GameObject.Name}: the characters switched off left out of its read-ahead ({a.AheadSkipCount} paths)");
+                    return;
+                }
+            }
+            catch (Exception e)
+            {
+                skipFailed = true;
+                Console.WriteLine("PLAYER kit characters: " + e.GetType().Name + ": " + e.Message);
+            }
+        }
+
+        /// <summary>The player animators' children switched off, looked at again (a level's hold, Watch).</summary>
+        public static void RefreshSkips()
+        {
+            if (skips.Count == 0 || skipFailed) return;
+            try
+            {
+                for (int i = skips.Count - 1; i >= 0; i--)
+                {
+                    var s = skips[i];
+                    if (s.Animator == null || s.Animator.Destroyed) { skips.RemoveAt(i); continue; }
+                    Cuphead360.Engine.RenderList.SkipInactiveParts(s.Animator, s.Parts);
+                }
+            }
+            catch (Exception e)
+            {
+                skipFailed = true;
+                Console.WriteLine("PLAYER kit characters: " + e.GetType().Name + ": " + e.Message);
             }
         }
 
@@ -152,7 +229,8 @@ namespace Cuphead360.Player
                                 // player one plays Mugman if player1IsMugman; player two the other one
                                 other = Member(prefab, (mugman != two) ? "cuphead" : "mugman") as UnityEngine.Object;
                             }
-                            int s = Cuphead360.Engine.RenderList.AheadHierarchy(prefab, other);
+                            // read when the meter is full (Watch), not here (SuperAtHold)
+                            int s = superAtHold ? Cuphead360.Engine.RenderList.AheadHierarchy(prefab, other) : 0;
                             if (trace) Console.WriteLine($"PLAYER kit: super {prefab.name}: {s} sprites and clips (left out: {other?.name ?? "nothing"})");
                             n += s;
                             if (Member(loadout, "charm")?.ToString() != "charm_EX")   // the EX charm takes the super's place
@@ -180,7 +258,7 @@ namespace Cuphead360.Player
                                 bool two = Member(player, "id")?.ToString() == "PlayerTwo";
                                 other = Member(super, (mugman != two) ? "cuphead" : "mugman") as UnityEngine.Object;
                             }
-                            int s = Cuphead360.Engine.RenderList.AheadHierarchy(super, other);
+                            int s = superAtHold ? Cuphead360.Engine.RenderList.AheadHierarchy(super, other) : 0;
                             if (trace) Console.WriteLine($"PLAYER kit: plane super {super.name}: {s} sprites and clips (left out: {other?.name ?? "nothing"})");
                             n += s;
                             if (Member(Member(Member(player, "stats"), "Loadout"), "charm")?.ToString() != "charm_EX")

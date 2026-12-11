@@ -409,10 +409,37 @@ void watchdog_report(unsigned ms) {
     XamLoaderTerminateTitle();
 }
 
+// Free memory under this, the watchdog's sample logs what holds the title's pages (once, and again each 2 MB lower,
+// until free is DIP_LOG_MB + 8 again). The fifty-fourth run's trip from Inkwell Hell to the third island dipped from 25
+// to 13 MB free just after the map loaded, the textures and the player's memory unchanged, where the fifty-second and
+// fifty-third runs froze: the kernel's own count says which kind of page took it.
+const unsigned DIP_LOG_MB = 16;
+
+static void memory_dip(unsigned free_mb) {
+    MM_QUERY_STATISTICS_RESULT st;
+    memset(&st, 0, sizeof(st));
+    st.size = sizeof(st);
+    if (!NT_SUCCESS(MmQueryStatistics(&st))) return;
+    const MM_QUERY_STATISTICS_SECTION& s = st.title;
+    struct mallinfo mi = mallinfo();
+    unsigned linear_kb = ch360_memory_kb(), back_kb = ch360_gc_memory(NULL, NULL);
+#define DIP_MB(p) ((unsigned)(((unsigned long long)(p) * 4096) >> 20))
+    logf("memory: %u MB free at frame %u (game: %s; loader: %s; replay: %s); the title's pages: physical %u MB (the GPU's), "
+         "virtual %u, heap %u, image %u, stack %u, pool %u, file cache %u, page tables %u; the player's committed %u MB "
+         "(linear %u, given back %u), textures %u MB, host heap %u MB (%u in use); last opened %s",
+         free_mb, g_frames_seen, (const char*)g_stage, g_texload_what, (const char*)g_replay_stage, DIP_MB(s.physical_pages),
+         DIP_MB(s.virtual_pages), DIP_MB(s.heap_pages), DIP_MB(s.image_pages), DIP_MB(s.stack_pages), DIP_MB(s.pool_pages),
+         DIP_MB(s.cache_pages), DIP_MB(s.page_table_pages), (linear_kb - (back_kb < linear_kb ? back_kb : linear_kb)) / 1024,
+         linear_kb / 1024, back_kb / 1024, (unsigned)(g_texture_bytes >> 20), (unsigned)(mi.arena >> 20),
+         (unsigned)(mi.uordblks >> 20), g_last_open);
+#undef DIP_MB
+}
+
 void* watchdog(void*) {
     xsdk_thread_move(1);
     unsigned seen = g_screen_frames;
     double moved = now_ms();
+    unsigned dip_logged = ~0u;
     for (;;) {
         struct timespec ts = { 0, 200000000 };
         nanosleep(&ts, NULL);
@@ -420,6 +447,12 @@ void* watchdog(void*) {
         unsigned free_mb, total_mb;
         memory_mb(&free_mb, &total_mb);
         if (free_mb < g_low_free_mb) g_low_free_mb = free_mb;
+        if (free_mb < DIP_LOG_MB && free_mb + 2 <= dip_logged && g_frames_seen > 0) {
+            dip_logged = free_mb;
+            memory_dip(free_mb);
+        } else if (free_mb >= DIP_LOG_MB + 8) {
+            dip_logged = ~0u;
+        }
         // armed once the title's first 600 frames are past (the boot's loads), never at a quit
         if (g_screen_frames != seen || g_frames_seen < 600 || g_quitting) {
             seen = g_screen_frames;
@@ -491,6 +524,13 @@ const unsigned MEMORY_FLOOR_MB = 24;
 // drawn lately go only under this, so the 12 MB between the two floors takes the collector's ups and downs in play
 // without a texture let go for them or read into what it gave back for a moment.
 const unsigned PLAYER_FLOOR_MB = 12;
+// Under the loading screen (g_log_loading): the player's commits leave this much. The fifty-fourth run's lowest free
+// memory (12-13 MB) came only at loads, the collector's commits digging to the floor above with the warm start's reads,
+// the loader and the clip reader busy, and one of those dips (just after the third island's map loaded) is where the
+// fifty-second and fifty-third runs froze. Textures are let go there for it; in play the floor stays at 12 (the
+// collector's ups and downs).
+const unsigned PLAYER_FLOOR_LOADING_MB = 20;
+static unsigned player_floor_mb() { return g_log_loading ? PLAYER_FLOOR_LOADING_MB : PLAYER_FLOOR_MB; }
 // Free memory the player never takes (its linear memory's growth, the collector's pages): the kernel's own. A title
 // taking the last of it freezes the 360 hard with nothing logged (cult360's first console runs, which this reserve
 // turned into a logged out of memory); refused here, the growth fails as an out of memory the log reports, with this
@@ -4493,7 +4533,7 @@ extern "C" int __wrap_srt_plat_commit(void* base, unsigned long long from, unsig
         // Each growth, to find why the console's player outgrows the PC's.
         logf("memory: player %u -> %u MB at frame %u (%s); %u MB free, textures %u MB", (unsigned)(from >> 20),
              (unsigned)(to >> 20), g_frames_seen, (const char*)g_stage, free_mb, (unsigned)(g_texture_bytes >> 20));
-        unsigned need_mb = (unsigned)((to - from) >> 20) + 1 + PLAYER_FLOOR_MB;
+        unsigned need_mb = (unsigned)((to - from) >> 20) + 1 + player_floor_mb();
         if (free_mb < need_mb) {
             size_t freed = 0;
             if (gpu_lock_within(1000)) {
@@ -4545,7 +4585,7 @@ extern "C" int ch360_plat_memory_decommit(void* p, size_t n) {
 extern "C" int ch360_plat_memory_commit(void* p, size_t n) {
     unsigned free_mb, total_mb;
     memory_mb(&free_mb, &total_mb);
-    unsigned need_mb = (unsigned)(n >> 20) + 1 + PLAYER_FLOOR_MB;
+    unsigned need_mb = (unsigned)(n >> 20) + 1 + player_floor_mb();
     if (g_renderer && free_mb < need_mb && gpu_lock_within(1000)) {
         g_renderer->make_room((size_t)(need_mb - free_mb) << 20);
         pthread_mutex_unlock(&g_gpu_lock);

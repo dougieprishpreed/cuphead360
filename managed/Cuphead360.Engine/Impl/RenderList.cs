@@ -693,6 +693,61 @@ namespace Cuphead360.Engine
         /// <summary>A clip's sprites read ahead (an animator's next states: NAnimator.ReadAheadNext).</summary>
         internal static void AheadClipOf(ClipData clip) { if (ReadAhead != null) AheadClip(clip); }
 
+        /// <summary>A clip's sprites but those its swaps show on the skipped paths (null: all), as AheadClip.</summary>
+        internal static void AheadClipOf(ClipData clip, HashSet<uint> skip)
+        {
+            if (ReadAhead == null || clip == null) return;
+            if (skip == null) { AheadClip(clip); return; }
+            if (!sceneAsk && Clock.FrameCount - clip.AheadFrame < ClipAheadFrames) return;
+            clip.AheadFrame = Clock.FrameCount;
+            var keep = clip.KeptOutside(skip);
+            clip.Shown(out var order, out _);
+            foreach (int i in order) if (keep[i]) AheadObject(clip.PPtrs[i]);
+        }
+
+        /// <summary>
+        /// An animator's parts it won't show (each GameObject or component among <paramref name="parts"/> that is switched
+        /// off), their sprite swaps left out of its read-ahead (NAnimator.AheadSkip). The player's animator drives the
+        /// Cuphead, Mugman and Ms. Chalice children together (LevelPlayerAnimationController, PlanePlayerAnimationController
+        /// switch one on): the other two's frames were read at every level's hold and never drawn. Cheap when nothing
+        /// changed (Cuphead360.Player's PlayerKit calls it a few times a second).
+        /// </summary>
+        public static void SkipInactiveParts(UnityEngine.Object animator, params UnityEngine.Object[] parts)
+        {
+            if (Objects.Comp(animator) is NAnimator a) SkipInactiveParts(a, parts);
+        }
+
+        /// <summary>
+        /// Called once for each animator, at its first read-ahead (before it asks for anything): the host's chance to set
+        /// its parts it won't show (SkipInactiveParts). The player's animator is made and steps in the same frame.
+        /// </summary>
+        public static Action<NAnimator> FirstAheadOf;
+
+        public static void SkipInactiveParts(NAnimator a, UnityEngine.Object[] parts)
+        {
+            if (a == null || a.Destroyed || a.GameObject?.Transform == null || parts == null) return;
+            int sig = 0;
+            var gos = new NGameObject[parts.Length];
+            for (int i = 0; i < parts.Length && i < 30; i++)
+            {
+                var p = parts[i];
+                gos[i] = p is GameObject g ? Objects.GO(g) : Objects.Comp(p)?.GameObject;
+                if (gos[i] != null && !gos[i].ActiveSelf) sig |= 1 << i;
+            }
+            if (sig == a.AheadSkipSig) return;
+            if (a.AheadSkipSig >= 0) a.AheadReset();   // the characters switched since: its next states asked again
+            a.AheadSkipSig = sig;
+            HashSet<uint> skip = null;
+            for (int i = 0; i < gos.Length && i < 30; i++)
+            {
+                if ((sig & (1 << i)) == 0) continue;
+                var below = PathsBelow(a.GameObject.Transform, gos[i].Transform);
+                if (below == null) continue;
+                if (skip == null) skip = below; else skip.UnionWith(below);
+            }
+            a.AheadSkip = skip;
+        }
+
         /// <summary>
         /// Every sprite an object's hierarchy shows and every clip of its animators, read ahead: a prefab the game makes
         /// copies of in play (the equipped weapons' shots and EX, the super: Cuphead360.Player's PlayerKit, at a level's
@@ -780,13 +835,21 @@ namespace Cuphead360.Engine
         /// The sprites a clip shows in its first <paramref name="seconds"/>: a state an animator may go to next
         /// (NAnimator.ReadAheadNext; the rest is asked for when it enters the state).
         /// </summary>
-        internal static void AheadClipLead(ClipData clip, float seconds)
+        internal static void AheadClipLead(ClipData clip, float seconds, HashSet<uint> skip = null)
         {
             if (ReadAhead == null || clip == null) return;
             if (!sceneAsk && (Clock.FrameCount - clip.LeadAheadFrame < ClipAheadFrames || Clock.FrameCount - clip.AheadFrame < ClipAheadFrames)) return;
             clip.LeadAheadFrame = Clock.FrameCount;
             clip.Shown(out var order, out var at);
-            for (int k = 0; k < order.Length && (k == 0 || at[k] <= seconds); k++) AheadObject(clip.PPtrs[order[k]]);
+            var keep = skip == null ? null : clip.KeptOutside(skip);
+            // the first sprite it shows (of those kept) and the rest within the lead
+            bool first = true;
+            for (int k = 0; k < order.Length && (first || at[k] <= seconds); k++)
+            {
+                if (keep != null && !keep[order[k]]) continue;
+                AheadObject(clip.PPtrs[order[k]]);
+                first = false;
+            }
         }
 
         static void AheadObject(UnityEngine.Object o)

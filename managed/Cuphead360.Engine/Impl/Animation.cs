@@ -30,6 +30,25 @@ namespace Cuphead360.Engine
         public int LeadAheadFrame = int.MinValue / 2;
         int[] shownOrder;
         float[] shownAt;
+        HashSet<uint> keptFor;
+        bool[] kept;
+
+        /// <summary>
+        /// Which of its PPtrs its sprite swaps show on paths outside <paramref name="skip"/> (an animator's children it
+        /// won't show: NAnimator.AheadSkip). The last set's answer is kept: an animator's set changes rarely.
+        /// </summary>
+        internal bool[] KeptOutside(HashSet<uint> skip)
+        {
+            if (keptFor == skip && kept != null) return kept;
+            var idx = new List<int>();
+            foreach (var b in Bindings)
+                if (b.IsPPtr && !skip.Contains(b.Path)) PPtrIndices(b.FirstCurve, idx);
+            var keep = new bool[PPtrs.Length];
+            foreach (int i in idx) if (i >= 0 && i < keep.Length) keep[i] = true;
+            keptFor = skip;
+            kept = keep;
+            return keep;
+        }
         // Streamed: per curve, key times and cubic coefficients.
         float[][] keyTimes = new float[0][];
         float[][] keyCoeffs = new float[0][];
@@ -1005,6 +1024,19 @@ namespace Cuphead360.Engine
         int[] aheadStates;
 
         /// <summary>
+        /// The animation paths (Crc32, as clips' bindings name them) of children it won't show, whose sprite swaps its
+        /// read-ahead leaves out (RenderList.SkipInactiveParts: the player's animator drives the Cuphead, Mugman and
+        /// Ms. Chalice children together, one of them on; in a PC trace of Saltbaker 10 MB of the other two's frames were
+        /// read at every level's hold and never drawn). Null: every swap. AheadSkipSig: which parts were off.
+        /// </summary>
+        internal HashSet<uint> AheadSkip;
+        internal int AheadSkipSig = -1;
+        /// <summary>How many paths its read-ahead leaves out (AheadSkip).</summary>
+        public int AheadSkipCount => AheadSkip?.Count ?? 0;
+        /// <summary>Its next states asked again at its next step (its AheadSkip changed).</summary>
+        internal void AheadReset() { aheadStates = null; }
+
+        /// <summary>
         /// When a layer's state changes, the clips of the states it can go to next are read ahead (the host
         /// reads their sprite pages if memory allows). Only clips already playing were read ahead: in the
         /// twenty-fifth run most of the fights' texture loads came on demand (the Frogs 162 of 194), an
@@ -1014,17 +1046,19 @@ namespace Cuphead360.Engine
         internal void ReadAheadCurrent()
         {
             if (RenderList.ReadAhead == null || Data == null || Layers.Length == 0) return;
+            if (AheadSkipSig == -1) { AheadSkipSig = -2; RenderList.FirstAheadOf?.Invoke(this); }   // its parts it won't show
             for (int li = 0; li < Layers.Length && li < Data.Layers.Length; li++)
             {
                 int src = Data.Layers[li].Source >= 0 ? Data.Layers[li].Source : li;
                 var cur = Layers[src].Current;
-                if (cur != null) RenderList.AheadClipOf(ClipAt(li, StateAt(src, cur.State)));
+                if (cur != null) RenderList.AheadClipOf(ClipAt(li, StateAt(src, cur.State)), AheadSkip);
             }
         }
 
         internal void ReadAheadNext()
         {
             if (RenderList.ReadAhead == null || Data == null || Layers.Length == 0) return;
+            if (AheadSkipSig == -1) { AheadSkipSig = -2; RenderList.FirstAheadOf?.Invoke(this); }   // its parts it won't show
             if (aheadStates == null || aheadStates.Length != Layers.Length) { aheadStates = new int[Layers.Length]; for (int i = 0; i < aheadStates.Length; i++) aheadStates[i] = -1; }
             int near = -1;   // within the read-ahead's reach (RenderList.InReach): asked once, when a state changed
             for (int li = 0; li < Layers.Length && li < Data.Layers.Length; li++)
@@ -1039,7 +1073,7 @@ namespace Cuphead360.Engine
                 var s = StateAt(src, cur.State);
                 if (s == null) continue;
                 // The state it entered: the rest of its clip (as a state it might go to, only its first part was asked).
-                if (LeadSeconds > 0f) RenderList.AheadClipOf(ClipAt(li, s));
+                if (LeadSeconds > 0f) RenderList.AheadClipOf(ClipAt(li, s), AheadSkip);
                 var m = Data.Machines[Data.Layers[src].Machine];
                 // The states it can go to next, and the machine's from any state (form changes, hits, deaths), then
                 // the ones after those, nearest first: two steps of lead. With one, a boss's attack reached the state
@@ -1061,8 +1095,8 @@ namespace Cuphead360.Engine
                 for (int k = 0; k < aheadNext.Count && k < MaxAheadStates; k++)
                 {
                     var clip = ClipAt(li, StateAt(src, aheadNext[k]));
-                    if (lead) RenderList.AheadClipLead(clip, LeadSeconds);
-                    else RenderList.AheadClipOf(clip);
+                    if (lead) RenderList.AheadClipLead(clip, LeadSeconds, AheadSkip);
+                    else RenderList.AheadClipOf(clip, AheadSkip);
                 }
             }
         }

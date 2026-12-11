@@ -451,6 +451,8 @@ namespace Cuphead360.Player
             // An atlas the game loads: its pages read ahead (the boot's preload of the title's atlases readies the logo).
             Atlases.Prefetch = src => TexturePrefetch(FileTextureId(src));
             // Sprites near the view and the clips those on screen play: their pages read ahead (converted ones only).
+            // The player's animator: the characters switched off left out of its read-ahead (PlayerKit.FirstAhead)
+            RenderList.FirstAheadOf = PlayerKit.FirstAhead;
             RenderList.ReadAhead = (t, box) =>
             {
                 if (RuntimePixels.Get(t) != null) return;
@@ -866,6 +868,7 @@ namespace Cuphead360.Player
                 levelSettled = false;
             }
             levelFrames++;
+            PlayerKit.RefreshSkips();   // the player's characters as the level switches them (Ms. Chalice's charm)
             if (levelFrames % 5 == 1 && Atlases.Outstanding == 0)
             {
                 // A menu (the slot select, the shop, the results) shows most of what it has only as it plays: its

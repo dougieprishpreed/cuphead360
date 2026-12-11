@@ -46,8 +46,13 @@ bg_devil_smoke 50
 # The fiftieth run: his first phase hitched "every time something happened". A 90-s first phase (work/t64) draws 178 MB
 # in each 30 s (his first phase's atlas 75 MB of it, the background 32-44, the smoke 27), his attacks' pages read again. Copies to try: frames
 # over 8 ms late 337 / 223 / 133 -> 168 / 112 / 65, nearly all of what is left the third phase's first seconds.
-try devillevelp1 65
+try devillevelp1 55
 try devillevelbg 75
+# The fifty-fourth run (his first phase's copy at 65%): 132 frames over 50 ms in 186 s, 127 of them waits for his pages
+# (his second phase's atlas 6.1 s of waits, the bombs; his first's 2.9, the snake), the read-ahead held back by memory in
+# 3091 frames. The simulation (work/t67, the console's room ~150 MB as the pack stores pixels): 43 frames over 50 ms ->
+# 10 with both phases' atlases at 55% (the background staying at 75%).
+try devillevelp3 55
 # Moonshine Mob's anteater and boss (phase 3's art only): 118-132 / 123-159.
 rumrunners_phase3 70
 # Mortimer Freeze, first two phases: 118-132 / 125-150 (its background ~95 MB).
