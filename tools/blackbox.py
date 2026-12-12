@@ -1,7 +1,9 @@
 """Print a console run's blackbox.bin (console/xsdk/main.cpp, "the black box") in order, the newest record last.
 
-The console writes one 1024-byte record each 100 ms while loading, for 6 s after a load, while a save is written and in
-a stall, into a ring of 256 records: after a freeze the last record is the console's state within 100 ms of it.
+The console writes 1024-byte records into a ring of 2048: one each 10 ms in its fast mode (a load's hold-ups, the 3 s
+after a load, a save, the first 5 s of a stall), each 100 ms in the rest of a load and the 6 s after it, each second in
+a stall past 5 s. After a freeze the last record is the console's state within 10 ms of it. Records marked "fast" or
+"slow"; "write N ms" is what the record before cost the drive.
 
     python tools/blackbox.py work/console/hw58/blackbox.bin            # every record kept
     python tools/blackbox.py work/console/hw58/blackbox.bin --last 20  # the last 20

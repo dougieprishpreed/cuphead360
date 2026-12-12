@@ -366,6 +366,25 @@ bool fault_code(unsigned code) {
 }
 bool title_code(unsigned iar) { return iar < 0x80000000u || iar >= 0x82000000u; }
 
+// The handler has never been seen firing in this title (2026-12-12, the fifty-ninth run). faulttest.txt beside the XEX:
+// at the start, before anything else runs, fault_probe reads FAULT_PROBE_ADDRESS (nothing is mapped there); the handler
+// logs it and resumes past the read (IAR + 4, returning -1, as forever360's probe was verified on the console). The file
+// is then deleted. Had the handler not taken it, the console would have stopped at the start, as an island freeze does.
+const unsigned FAULT_PROBE_ADDRESS = 0x00000100u;
+volatile unsigned g_fault_probe = 0, g_fault_probe_read = 0;
+volatile uintptr_t g_fault_probe_at = FAULT_PROBE_ADDRESS;   // through a variable: GCC knows nothing is at a constant there
+__attribute__((noinline)) void fault_probe() {
+    g_fault_probe_read = *(volatile const unsigned*)g_fault_probe_at;
+}
+
+// Faults in the kernel's or XAM's code (0x80000000-0x81FFFFFF) are theirs and passed on as before (they raise and take
+// their own); one their code doesn't take ends the console with nothing logged. Each is kept here, with no file call,
+// for the black box and the watchdog, and its line drawn on the screen's bottom strip (strip_text, below): a fault that
+// stops the console leaves it there.
+volatile unsigned g_kfault_count = 0, g_kfault_code = 0, g_kfault_iar = 0, g_kfault_lr = 0, g_kfault_addr = 0, g_kfault_hw = 0;
+volatile double g_kfault_ms = 0;
+static void strip_text(const char* s, uint32_t color);   // the watchdog's section
+
 void fault_line(const char* fmt, ...) {
     char buf[480];
     va_list ap;
@@ -387,11 +406,39 @@ int32_t fault_handler(uint32_t first, uint32_t, uint32_t, uint32_t) {
     const unsigned code = fault_rd32(rec), nparams = fault_rd32(rec + 16);
     const unsigned p0 = nparams > 0 ? fault_rd32(rec + 20) : 0, p1 = nparams > 1 ? fault_rd32(rec + 24) : 0;
     const unsigned iar = fault_rd32(ctx + 0x08), lr = fault_rd32(ctx + 0x0C);
+    const unsigned addr = nparams > 1 ? p1 : p0, hw = (unsigned)xsdk_thread_hardware_thread();
+    if (g_fault_probe && code == 0xC0000005u && addr == FAULT_PROBE_ADDRESS && title_code(iar)) {
+        g_fault_probe = 0;
+        fault_line("fault test (faulttest.txt): the read of %08X at %08X (lr %08X) was caught on hardware thread %u; "
+                   "resumed past it", addr, iar, lr, hw);
+        *(volatile unsigned*)(uintptr_t)(ctx + 0x08) = iar + 4;
+        return -1;
+    }
+    if (fault_code(code) && !title_code(iar)) {   // the kernel's or XAM's: kept and shown, then passed on
+        unsigned n = __atomic_add_fetch(&g_kfault_count, 1u, __ATOMIC_RELAXED);
+        g_kfault_code = code;
+        g_kfault_iar = iar;
+        g_kfault_lr = lr;
+        g_kfault_addr = addr;
+        g_kfault_hw = hw;
+        g_kfault_ms = now_ms();
+        if (n <= 200) {   // drawing costs ~1 ms: had they come often, the black box's count says so
+            char s[128];
+            snprintf(s, sizeof(s), "KERNEL FAULT %u: %08X at %08X lr %08X addr %08X hw %u frame %u", n, code, iar, lr, addr, hw,
+                     g_frames_seen);
+            strip_text(s, 0x0000FFFFu);
+        }
+        return 0;
+    }
     if (!fault_code(code) || !title_code(iar)) return 0;                    // theirs: searched on
     if (__atomic_exchange_n(&g_in_fault, 1u, __ATOMIC_ACQUIRE)) return 0;   // one report
+    {
+        char s[128];
+        snprintf(s, sizeof(s), "FAULT: %08X at %08X lr %08X addr %08X hw %u frame %u", code, iar, lr, addr, hw, g_frames_seen);
+        strip_text(s, 0x0000FFFFu);
+    }
     fault_line("FAULT: code %08X at %08X, lr %08X; %s %08X; hardware thread %u, frame %u", code, iar, lr,
-               code == 0xC0000005u ? (p0 ? "a write to" : "a read of") : "parameter", nparams > 1 ? p1 : p0,
-               (unsigned)xsdk_thread_hardware_thread(), g_frames_seen);
+               code == 0xC0000005u ? (p0 ? "a write to" : "a read of") : "parameter", addr, hw, g_frames_seen);
     fault_line("FAULT: game thread: %.80s; replay thread: %.80s; texture loader: %.79s; clip reader: %.80s",
                (const char*)g_stage, (const char*)g_replay_stage, g_texload_what, (const char*)ch360_clip_reader_stage);
     fault_line("FAULT: r1 %08X r3 %08X r4 %08X r5 %08X r6 %08X r7 %08X r8 %08X r9 %08X r10 %08X r11 %08X",
@@ -510,6 +557,90 @@ static void wd_draw() {
     }
 }
 
+// ------------------------------------------------------------ what still runs after a freeze: the screen's bottom strip
+// The fifty-ninth run (hw58) froze as every island freeze has: blackbox.bin's records stopped within 100 ms of the
+// loading screen's end (the new map's first save just begun), and neither watchdog drew its report, though the
+// fifty-sixth run's test showed that drawing works. On xSDK a CPU fault no handler takes (a stack overflow, one in the
+// kernel's or XAM's code) stops the whole console so, watchdogs included (ctr360's podium, 2026-11-01). The rows under
+// the watchdog's report (STRIP_Y on; the report fills rows 0-687) show what still runs, drawn with the CPU into the
+// front buffers, so they need neither the GPU nor the drive:
+// - six squares, one per hardware thread, each drawn by a thread of its own there (raised priority, a 250 ms sleep its
+//   one kernel call), blinking white once nothing has been drawn for STRIP_AFTER_MS past the first 600 frames;
+// - then two squares drawn by the hardware threads 1 and 4 ones: the kernel (the memory sampler's MmQueryStatistics
+//   returned within 2 s: green, else red) and the drive (the black box's last write within 2 s: green, else red; grey
+//   with no black box);
+// - then a line of text: a fault the handler saw (fault_handler; a kernel's or XAM's one is passed on as before).
+// Squares that don't appear: that hardware thread stopped; nothing at all: every CPU stopped.
+const unsigned STRIP_Y = 692, STRIP_SQUARE = 20, STRIP_STEP = 28, STRIP_X = 16, STRIP_TEXT_X = 260;
+const unsigned STRIP_COLS = (WD_W - STRIP_TEXT_X) / 10;
+// as the display reads a word: B, G, R, A
+const uint32_t STRIP_RED = 0x0000FFFFu, STRIP_GREEN = 0x00FF00FFu, STRIP_GREY = 0x707070FFu, STRIP_DIM = 0x303030FFu;
+const double STRIP_AFTER_MS = 12000;   // the longest still picture in the logged runs: 7.2 s (Chess castle's activation)
+volatile double g_bb_last_ok = 0;      // the black box's last good write (ms)
+volatile bool g_bb_running = false;    // the black box thread made its file
+volatile bool g_bb_fast = false;       // the black box records each 10 ms (the memory sampler samples as often)
+
+static void strip_fill(unsigned x0, unsigned w, uint32_t color) {
+    unsigned n = g_swap_images < 3 ? g_swap_images : 3;
+    for (unsigned i = 0; i < n; ++i) {
+        volatile uint32_t* px = xsdk_present_pixels(xsdk_present_buffer_address(i));
+        if (!px) continue;
+        for (unsigned y = STRIP_Y; y < STRIP_Y + STRIP_SQUARE; ++y)
+            for (unsigned x = x0; x < x0 + w && x < WD_W; ++x) px[xsdk_tiled_2d(x, y, WD_W, 2) >> 2] = color;
+    }
+    __sync_synchronize();
+}
+
+static void strip_text(const char* s, uint32_t color) {
+    unsigned n = g_swap_images < 3 ? g_swap_images : 3;
+    size_t len = strlen(s);
+    if (len > STRIP_COLS) len = STRIP_COLS;
+    for (unsigned i = 0; i < n; ++i) {
+        volatile uint32_t* px = xsdk_present_pixels(xsdk_present_buffer_address(i));
+        if (!px) continue;
+        for (unsigned gy = 0; gy < 20; ++gy)
+            for (unsigned x = STRIP_TEXT_X; x < WD_W; ++x) {
+                unsigned col = (x - STRIP_TEXT_X) / 10, gx = (x - STRIP_TEXT_X) % 10;
+                uint32_t c = WD_BLACK;
+                if (col < len) {
+                    unsigned char ch = (unsigned char)s[col];
+                    if (ch >= 0x20 && ch < 0x7F && (g_wd_font[ch - 0x20][gy] << gx & 0x8000)) c = color;
+                }
+                px[xsdk_tiled_2d(x, STRIP_Y + gy, WD_W, 2) >> 2] = c;
+            }
+    }
+    __sync_synchronize();
+}
+
+void* strip_square(void* arg) {
+    const unsigned k = (unsigned)(uintptr_t)arg;
+    xsdk_thread_move(k);
+    xsdk_thread_set_priority(XSDK_CURRENT_THREAD, WD_PRIORITY, NULL);
+    unsigned seen = g_screen_frames;
+    double moved = now_ms();
+    bool on = false;
+    for (;;) {
+        struct timespec ts = { 0, 250000000 };
+        nanosleep(&ts, NULL);
+        double now = now_ms();
+        if (g_screen_frames != seen || g_frames_seen < 600 || g_quitting) {
+            seen = g_screen_frames;
+            moved = now;
+            continue;
+        }
+        if (now - moved < STRIP_AFTER_MS) continue;
+        on = !on;
+        strip_fill(STRIP_X + k * STRIP_STEP, STRIP_SQUARE, on ? WD_WHITE : STRIP_DIM);
+        if (k == 1 || k == 4) {
+            double sampled = g_sampler_at, wrote = g_bb_last_ok;
+            strip_fill(STRIP_X + 6 * STRIP_STEP + 8, STRIP_SQUARE, sampled > 0 && now - sampled < 2000 ? STRIP_GREEN : STRIP_RED);
+            strip_fill(STRIP_X + 7 * STRIP_STEP + 8, STRIP_SQUARE,
+                       !g_bb_running ? STRIP_GREY : wrote > 0 && now - wrote < 2000 ? STRIP_GREEN : STRIP_RED);
+        }
+    }
+    return NULL;
+}
+
 // The report's lines: each thread's stage and how long since the watchdog saw it change (its samples every 200 ms).
 struct WdSeen {
     const volatile void* what;
@@ -589,6 +720,10 @@ static void wd_report(unsigned k, double now, double stopped_at, const char* sta
     double sampled = g_sampler_at;
     wd_line("memory: %u MB free (the sampler's last, %u ms ago), player %u MB, textures %u MB; fault %u", g_last_free_mb,
             sampled > 0 ? (unsigned)(now - sampled) : 0, ch360_memory_kb() / 1024, (unsigned)(g_texture_bytes >> 20), g_in_fault);
+    if (g_kfault_count)
+        wd_line("faults in the kernel's or XAM's code: %u; the last %08X at %08X, lr %08X, address %08X, hardware thread %u, "
+                "%u ms ago", g_kfault_count, g_kfault_code, g_kfault_iar, g_kfault_lr, g_kfault_addr, g_kfault_hw,
+                (unsigned)(now - g_kfault_ms));
     double bb = g_bb_writing;
     wd_line("black box: %u records written%s", g_bb_seq, bb > 0 ? "; one being written" : "");
     if (bb > 0) wd_line("black box: its write under way for %u ms", (unsigned)(now - bb));
@@ -677,14 +812,25 @@ static void memory_dip(unsigned free_mb) {
 // The memory sampler (hardware thread 5, with the log, the save writer and the clip reader): free memory every 200 ms
 // for the heartbeat's least since the last and the watchdog's report, and the dip lines. Its kernel calls are kept off
 // the watchdogs' hardware threads.
+// While the black box records each 10 ms (g_bb_fast: a load's hold-up, the 3 s after a load, a save, a stall), it samples
+// each 10 ms too, in KB (the fifty-ninth run's last records: 10 MB gone in 100 ms just before the freeze, no texture's).
+volatile unsigned g_last_free_kb = 0;
+unsigned memory_free_kb() {
+    MM_QUERY_STATISTICS_RESULT st;
+    memset(&st, 0, sizeof(st));
+    st.size = sizeof(st);
+    MmStage stage("counting free memory");
+    if (!NT_SUCCESS(MmQueryStatistics(&st))) return 0;
+    return st.title.available_pages * 4;
+}
 void* memory_sampler(void*) {
     xsdk_thread_move(5);
     unsigned dip_logged = ~0u;
     for (;;) {
-        struct timespec ts = { 0, 200000000 };
+        struct timespec ts = { 0, g_bb_fast ? 10000000 : 200000000 };
         nanosleep(&ts, NULL);
-        unsigned free_mb, total_mb;
-        memory_mb(&free_mb, &total_mb);
+        unsigned free_kb = memory_free_kb(), free_mb = free_kb >> 10;
+        g_last_free_kb = free_kb;
         g_last_free_mb = free_mb;
         g_sampler_at = now_ms();
         if (free_mb < g_low_free_mb) g_low_free_mb = free_mb;
@@ -4814,10 +4960,21 @@ extern "C" int ch360_plat_file_write(const char* path, const void* data, size_t 
 // stall (no game frame for 300 ms), none in play. Each record goes through to the drive at once (no cache), into a
 // file made full-size at the start (a write never grows it). tools/blackbox.py prints them in order.
 // noblackbox.txt beside the XEX turns it off.
-const unsigned BB_RECORD = 1024, BB_RECORDS = 256, BB_FILL = 16384;
+// The fifty-ninth run's (hw58) last record came within 100 ms of the freeze: the loading screen just ended, the new map's
+// first frame under way. Now one each 10 ms in the fast mode (g_bb_fast): the game's draws held up 40 ms or more (a
+// load's hold-up, a hitch), the 3 s after a load, a save, a stall; else each 100 ms as before. 2048 records (2 MB): the
+// last 20 s of the fast mode. Each record adds how long the game thread has been at its stage, free memory in KB (the
+// sampler's 10 ms samples then), big blocks' bytes, faults seen in the kernel's or XAM's code and the black box's own
+// write times (what its writes cost the drive's other readers).
+const unsigned BB_RECORD = 1024, BB_RECORDS = 2048, BB_FILL = 16384;
+const double BB_FAST_HOLD_MS = 40, BB_FAST_AFTER_LOAD_MS = 3000;
 bool g_bb_off = false;
 static unsigned char g_bb_buf[BB_FILL] __attribute__((aligned(4096)));
 extern "C" const char* ch360_learn_scene_name(void);
+extern "C" size_t spire_big_bytes(void);
+static const volatile char* g_bb_stage_seen = NULL;   // the game thread's stage at the last record, and since when
+static double g_bb_stage_since = 0;
+static double g_bb_write_ms = 0, g_bb_write_max_ms = 0;   // the last record's write, the longest in this fast stretch
 
 static bool bb_write(HANDLE h, const void* data, uint32_t n, uint64_t at, bool flush) {
     IO_STATUS_BLOCK io;
@@ -4884,8 +5041,14 @@ static void bb_record(unsigned seq, double now, double since_start) {
     BB_ADD("BB %u at %u ms: frame %u, drawn %u, scene %.40s%s; %u MB free (%u ms ago), player %u MB, textures %u MB\n", seq,
            (unsigned)since_start, g_frames_seen, g_screen_frames, ch360_learn_scene_name(), g_log_loading ? ", loading" : "",
            g_last_free_mb, sampled > 0 ? (unsigned)(now - sampled) : 0, ch360_memory_kb() / 1024, (unsigned)(g_texture_bytes >> 20));
-    BB_ADD(" game: %.60s | replay: %.40s | loader: %.72s (%u done) | clip reader: %.40s\n", (const char*)g_stage,
-           (const char*)g_replay_stage, g_texload_what, g_texload_done, (const char*)ch360_clip_reader_stage);
+    BB_ADD(" game: %.60s (%u ms) | replay: %.40s | loader: %.72s (%u done) | clip reader: %.40s\n", (const char*)g_stage,
+           (unsigned)(now - g_bb_stage_since), (const char*)g_replay_stage, g_texload_what, g_texload_done,
+           (const char*)ch360_clip_reader_stage);
+    BB_ADD(" free %u KB | big blocks %u KB | kernel faults %u", g_last_free_kb, (unsigned)(spire_big_bytes() >> 10), g_kfault_count);
+    if (g_kfault_count)
+        BB_ADD(" (last %08X at %08X lr %08X addr %08X hw %u, %u ms ago)", g_kfault_code, g_kfault_iar, g_kfault_lr, g_kfault_addr,
+               g_kfault_hw, (unsigned)(now - g_kfault_ms));
+    BB_ADD(" | write %u ms, longest %u | %s\n", (unsigned)g_bb_write_ms, (unsigned)g_bb_write_max_ms, g_bb_fast ? "fast" : "slow");
     BB_ADD(" save: %.40s (%u ms; %u begun) | log: %.40s (tick %u) | audio turn %u", (const char*)g_save_stage,
            save_since > 0 ? (unsigned)(now - save_since) : 0, g_saves_begun, (const char*)g_log_stage, g_log_ticks, g_audio_ticks);
     bool gpu_free = pthread_mutex_trylock(&g_gpu_lock) == 0;
@@ -4915,28 +5078,60 @@ void* blackbox(void*) {
         logf("black box: blackbox.bin couldn't be made beside the XEX: none this run");
         return NULL;
     }
-    logf("black box: blackbox.bin, the last %u records of each thread's place (one per 100 ms in loads, saves and stalls), %s",
-         BB_RECORDS, mode);
-    double start = now_ms(), frame_at = start, active_until = 0;
-    unsigned frames_at = 0;
-    bool was_loading = false, failed = false;
+    logf("black box: blackbox.bin, the last %u records of each thread's place (each 10 ms in a load's hold-ups, the 3 s after "
+         "a load, saves and stalls; each 100 ms in the rest of a load and 6 s after it), %s", BB_RECORDS, mode);
+    g_bb_running = true;
+    g_bb_last_ok = now_ms();
+    double start = now_ms(), frame_at = start, active_until = 0, fast_until = 0, recorded_at = 0, write_total = 0;
+    unsigned frames_at = 0, records = 0, fast_records = 0;
+    bool was_loading = false, failed = false, was_active = false;
     for (;;) {
-        struct timespec ts = { 0, 100000000 };
+        struct timespec ts = { 0, 10000000 };
         nanosleep(&ts, NULL);
         double now = now_ms();
         if (g_frames_seen != frames_at) {
             frames_at = g_frames_seen;
             frame_at = now;
         }
+        if (g_stage != g_bb_stage_seen) {
+            g_bb_stage_seen = g_stage;
+            g_bb_stage_since = now;
+        }
         bool loading = g_log_loading;
-        if (was_loading && !loading) active_until = now + 6000;
+        if (was_loading && !loading) {
+            active_until = now + 6000;
+            fast_until = now + BB_FAST_AFTER_LOAD_MS;
+        }
         was_loading = loading;
-        if (g_quitting || !(loading || g_save_since > 0 || now < active_until || now - frame_at > 300)) continue;
+        // A stall past 5 s (a freeze the CPUs survive) records once a second, so the ring keeps what came before it.
+        double still = now - frame_at;
+        bool held = g_last_draw_ms > 0 && now - g_last_draw_ms >= BB_FAST_HOLD_MS && (loading || now < active_until);
+        bool fast = !g_quitting && still < 5000 && (now < fast_until || g_save_since > 0 || still > 300 || held);
+        bool active = !g_quitting && (fast || loading || now < active_until || still > 300);
+        g_bb_fast = fast;
+        if (was_active && !active && records) {   // a load's end (and its 6 s after): what the records cost the drive
+            logf("black box: %u records (%u each 10 ms), writes %u ms on average, the longest %u ms", records, fast_records,
+                 (unsigned)(write_total / records), (unsigned)g_bb_write_max_ms);
+            records = fast_records = 0;
+            write_total = g_bb_write_max_ms = 0;
+        }
+        was_active = active;
+        if (!active) continue;
+        double gap = fast ? 0 : still >= 5000 ? 995 : 95;
+        if (now - recorded_at < gap) continue;
+        recorded_at = now;
+        ++records;
+        if (fast) ++fast_records;
         unsigned seq = g_bb_seq;
         bb_record(seq, now, now - start);
         g_bb_writing = now;
         bool ok = bb_write(h, g_bb_buf, BB_RECORD, (uint64_t)(seq % BB_RECORDS) * BB_RECORD, flush);
+        double done = now_ms();
         g_bb_writing = 0;
+        g_bb_write_ms = done - now;
+        write_total += g_bb_write_ms;
+        if (g_bb_write_ms > g_bb_write_max_ms) g_bb_write_max_ms = g_bb_write_ms;
+        if (ok) g_bb_last_ok = done;
         g_bb_seq = seq + 1;
         if (!ok && !failed) {
             failed = true;
@@ -5147,6 +5342,22 @@ int main() {
     if (fresh) fclose(fresh);
     logf("Cuphead360 (xSDK) %s", CH360_GIT_COMMIT);
     install_fault_handler();
+    if (FILE* t = fopen("game:/faulttest.txt", "rb")) {
+        fclose(t);
+        xsdk_log_write("fault test (faulttest.txt): reading %08X next; a console stopped here means the handler missed it",
+                       FAULT_PROBE_ADDRESS);
+        g_fault_probe = 1;
+        fault_probe();
+        if (g_fault_probe) {
+            g_fault_probe = 0;
+            logf("faulttest.txt: the test read of %08X didn't fault (something is mapped there): the handler is untested",
+                 FAULT_PROBE_ADDRESS);
+        } else {
+            logf("faulttest.txt: the fault handler caught the test read of %08X and the game went on (default.log has its "
+                 "line); the file is deleted", FAULT_PROBE_ADDRESS);
+        }
+        remove("game:/faulttest.txt");
+    }
     {
 #ifdef CH360_TEST64
         FILE* q = NULL;   // the test build logs whatever nolog.txt says
@@ -5265,6 +5476,14 @@ int main() {
         for (unsigned k = 0; k < WD_THREADS; ++k) {
             pthread_t wth;
             pthread_create(&wth, NULL, watchdog, (void*)(uintptr_t)k);
+        }
+        for (unsigned k = 0; k < 6; ++k) {   // the screen's bottom strip: one square per hardware thread
+            pthread_t sth;
+            pthread_attr_t sattr;
+            pthread_attr_init(&sattr);
+            pthread_attr_setstacksize(&sattr, 32 * 1024);
+            pthread_create(&sth, &sattr, strip_square, (void*)(uintptr_t)k);
+            pthread_attr_destroy(&sattr);
         }
         pthread_t mth, wrth;
         pthread_create(&mth, NULL, memory_sampler, NULL);
