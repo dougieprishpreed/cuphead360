@@ -177,6 +177,9 @@ void ch360_plat_audio_native(const float* lr, int frames);
 int ch360_plat_audio_queued(void);
 /* The player's stdout and stderr. */
 void ch360_plat_log(const char* text, size_t len);
+const char* ch360_learn_scene_name(void);
+void ch360_memory_map(char* out, size_t cap, int zero);   /* ch360_imports.c: the player's memory in parts (a diagnostic; zero: */
+extern int ch360_memmap_on;                                  /* count the all-zero pages, which reads them); memmap.txt */   /* ch360_imports.c: the scene playing ("-" before the first) */
 
 /* ---- the glue ---- */
 

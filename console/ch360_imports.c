@@ -18,6 +18,7 @@ int srt_mem_ok(U32 ptr, U32 len);
 U8* srt_mem_ptr(U32 ptr);
 
 static m6_playerInstance instance;
+static unsigned mm_start_kb;   /* the player's linear memory at its start (ch360_memory_map) */
 
 /* The player's stdout: drained into the log each frame (and at the end), and
  * by the console's log thread during long frames (the pipe has a lock). */
@@ -1138,6 +1139,8 @@ static unsigned plat_seen_cap;
 static unsigned learn_frame, learn_dirty, learn_asks;
 static int learn_far = -1;
 static char learn_scene[128];
+/* the scene playing (its learned list's name; "" before the first): code paging's CODEPAGE lines */
+const char* ch360_learn_scene_name(void) { return learn_scene[0] ? learn_scene : "-"; }
 static char learn_root[512];
 static unsigned* rm_by_name;
 static unsigned rm_by_name_size;
@@ -1331,6 +1334,15 @@ static void learn_begin(const char* scene) {
     ch360_plat_texture_warm(-1);
     ch360_plat_texture_age((int)scene_age(scene));   /* its read-ahead's age in play (readahead.txt; 0: the default) */
     strcpy(learn_scene, scene);
+    if (ch360_memmap_on) {
+        char mm[512];
+        size_t at;
+        snprintf(mm, sizeof(mm), "MEMMAP %s: ", scene);
+        at = strlen(mm);
+        ch360_memory_map(mm + at, sizeof(mm) - at - 1, 1);
+        strcat(mm, "\n");
+        ch360_plat_log(mm, strlen(mm));
+    }
     snprintf(path, sizeof(path), "%s/learned/%s.txt", learn_root, scene);
     f = fopen(path, "rb");
     if (f == NULL) {
@@ -2014,6 +2026,7 @@ int ch360_prepare(const char* root_dir, int argc, const char* const* argv, unsig
     m6_playerInstantiate(&instance, NULL);
     ch360_player_data_close();
     srt_set_memory(m6_playerExport6_memory(&instance));
+    mm_start_kb = (unsigned)(m6_playerExport6_memory(&instance)->size / 1024);
     /* after the module's memory (xsdk's heap takes the free address space at its first growth) */
     ch360_ctex_pack = ch360_pack_open(root_dir, "CTEX");
     remap_load();
@@ -2193,6 +2206,68 @@ U32 ch360_gc_release(wasmModuleInstance* inst, U32 p, U32 n) {
             return 0;
         }
     return 0;
+}
+
+/* The player's memory in parts (the console's memmap.txt, CH360_MEMMAP=1 on the PC; a diagnostic): the linear
+ * memory at the module's start (its data segments and the stack), the collector's blocks (held: pages not given
+ * back; kept: released blocks held for reuse), and what lies outside them (the runtime's and the game's own mallocs,
+ * malloc's free space), each with the pages of it that are all zero (held, but nothing in them). */
+static unsigned mm_zero_kb(U32 a, U32 b) {
+    unsigned kb = 0;
+    U32 k;
+    for (k = a / GC_PAGE; (U64)k * GC_PAGE < b; k++) {
+        const U32* w;
+        U32 i, n = GC_PAGE / 4;
+        if (gc_out != NULL && k < gc_out_cap && gc_out[k]) continue;
+        w = (const U32*)srt_mem_ptr(k * GC_PAGE);
+        for (i = 0; i < n && w[i] == 0; i++) {}
+        if (i == n) kb += GC_PAGE / 1024u;
+    }
+    return kb;
+}
+static unsigned mm_out_kb(U32 a, U32 b) {
+    unsigned kb = 0;
+    U32 k;
+    for (k = a / GC_PAGE; (U64)k * GC_PAGE < b; k++)
+        if (gc_out != NULL && k < gc_out_cap && gc_out[k]) kb += GC_PAGE / 1024u;
+    return kb;
+}
+int ch360_memmap_on;
+void ch360_memory_map(char* out, size_t cap, int zero) {
+    wasmMemory* m = m6_playerExport6_memory(&instance);
+    U32 size = m ? (U32)m->size : 0, start = mm_start_kb * 1024u;
+    unsigned i, blocks = 0, blk_kb = 0, blk_out = 0, blk_zero = 0, kept = 0, kept_kb = 0;
+    unsigned in_blocks_kb = 0, out_kb, other_out, other_zero, start_zero, kept_out = 0;
+    for (i = 0; i < GC_BLOCKS; i++) {
+        if (gc_block[i].p == 0) continue;
+        if (gc_block[i].kept) {
+            kept++;
+            kept_kb += gc_block[i].n / 1024u;
+            kept_out += mm_out_kb(gc_block[i].p, gc_block[i].p + gc_block[i].n);
+        } else {
+            blocks++;
+        }
+        in_blocks_kb += gc_block[i].n / 1024u;
+        blk_kb += gc_block[i].kept ? 0 : gc_block[i].n / 1024u;
+        if (!gc_block[i].kept) {
+            blk_out += mm_out_kb(gc_block[i].p, gc_block[i].p + gc_block[i].n);
+            if (zero) blk_zero += mm_zero_kb(gc_block[i].p, gc_block[i].p + gc_block[i].n);
+        }
+    }
+    out_kb = mm_out_kb(0, size);
+    start_zero = zero ? mm_zero_kb(0, start) : 0;
+    /* outside the blocks and the start: the whole minus those (zero pages counted over everything, less the rest) */
+    other_out = out_kb - blk_out - kept_out;
+    other_zero = zero ? mm_zero_kb(start, size) - blk_zero : 0;
+    {   /* the rest: signed (a block below the start's end would make it negative, not wrap) */
+        int rest_kb = (int)(size / 1024u) - (int)mm_start_kb - (int)in_blocks_kb;
+        snprintf(out, cap, "%sthe player's memory: %u MB linear, %u MB given back; the first %u MB (data, stack, first "
+                 "mallocs; %u MB of it zero); the collector's %u blocks %u MB (held %u, zero %u), %u kept %u MB (held %u); "
+                 "the rest %d MB (held %d, zero %u)",
+                 zero ? "" : "(zero pages not counted) ", size >> 20, out_kb >> 10, start >> 20, start_zero >> 10, blocks,
+                 blk_kb >> 10, (blk_kb - blk_out) >> 10, blk_zero >> 10, kept, kept_kb >> 10, (kept_kb - kept_out) >> 10,
+                 rest_kb / 1024, (rest_kb - (int)other_out) / 1024, other_zero >> 10);
+    }
 }
 
 /* A kept block of n bytes for the collector's reserve (aligned as it asks), or 0. */

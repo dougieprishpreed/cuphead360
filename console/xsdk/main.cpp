@@ -149,6 +149,11 @@ void flush_log(bool sync = false) {
 }
 
 void logf(const char* fmt, ...);
+#ifdef CH360_PAGED
+// Code paging (paging.c): the functions not in the XEX come from GameData/CODE.PAK when first called.
+extern "C" int ch360_paging_init(const char* path);
+extern "C" void ch360_page_stats(uint32_t* out);
+#endif
 double now_ms();
 void memory_mb(unsigned* free_mb, unsigned* total_mb);
 static unsigned g_gc_decommits, g_gc_commits, g_gc_made_room;
@@ -406,17 +411,19 @@ int32_t fault_handler(uint32_t first, uint32_t, uint32_t, uint32_t) {
 //   renderer's lock and its holder, memory. Redrawn every 2 s.
 // - A writer thread, made at the start, writes the report and cuphead360.txt's unwritten lines to default.log
 //   (xsdk_log_write) and closes it; the screen says whether that finished.
-// - 45 s later the title ends (XamLoaderTerminateTitle, on the writer thread); if the log never finished, or the title
-//   hasn't ended 10 s after that, the console reboots (HalReturnToFirmware, the kernel's export 0x28, routine 1).
-// What the user sees then names the case: the report on screen means the CPU runs; "written" means the drive answers;
-// no report at all means the console itself stopped.
+// - The report stays on the screen until the console is turned off (the user's photo of it). Ending the title
+//   (XamLoaderTerminateTitle) and rebooting (HalReturnToFirmware) both did nothing on the user's console when the
+//   fifty-sixth run's test tried them (2026-12-12), so neither is tried: the screen says to hold the power button.
+// What the user sees then names the case: the report on screen means the CPU runs; "written" means default.log was
+// written and closed; no report at all means the console itself stopped.
 // 30 s: the longest picture held still in the logged runs (hw38-hw52) was a scene's activation with nothing drawn,
 // 7.2 s (Chess castle, hw44); the replay thread draws through loads' hold-ups.
 const double WATCHDOG_MS = 30000;
-const double WD_SHOW_MS = 45000, WD_END_MS = 10000;
-// watchdogtest.txt beside the XEX: it fires 30 s after the first 600 frames whatever is drawn (to see its report once;
-// the writer deletes the file, so the next start plays normally).
+// watchdogtest.txt beside the XEX: it fires 30 s after the first 600 frames whatever is drawn, and then the game's
+// frames stop as a freeze's do (Renderer::frame waits for good: in the fifty-sixth run the game's frames kept drawing
+// over the report). The writer deletes the file, so the next start plays normally.
 bool g_wd_test = false;
+volatile int g_wd_hold = 0;
 
 #include "watchdog_font.h"
 
@@ -424,7 +431,7 @@ const unsigned WD_W = 1280, WD_H = 720, WD_COLS = WD_W / 10, WD_ROWS = 34;
 const uint32_t WD_BLACK = 0x000000FFu, WD_WHITE = 0xFFFFFFFFu;   // as the display reads a word (xsdk's present.c)
 char g_wd_lines[WD_ROWS][WD_COLS + 1], g_wd_snap[WD_ROWS][WD_COLS + 1];   // the screen's, the writer's copy
 unsigned g_wd_count = 0, g_wd_snap_count = 0, g_wd_len[WD_ROWS];
-volatile int g_wd_go = 0, g_wd_written = 0, g_wd_end = 0;
+volatile int g_wd_go = 0, g_wd_written = 0;
 
 static void wd_line(const char* fmt, ...) {
     if (g_wd_count >= WD_ROWS) return;
@@ -490,7 +497,7 @@ static void wd_sample(double now) {
 static void wd_report(double now, double stopped_at, const char* status) {
     g_wd_count = 0;
     if (g_wd_test)
-        wd_line("CUPHEAD360 WATCHDOG TEST (watchdogtest.txt): this is how a freeze's report looks. Delete the file after.");
+        wd_line("CUPHEAD360 WATCHDOG TEST (watchdogtest.txt): this is how a freeze's report looks (the file is deleted).");
     else
         wd_line("CUPHEAD360 WATCHDOG: nothing drawn for %u s. Please take a photo of this screen.",
                 (unsigned)((now - stopped_at) / 1000));
@@ -543,54 +550,32 @@ void* wd_writer(void*) {
     xsdk_log_close();
     if (g_wd_test) remove("game:/watchdogtest.txt");   // once: the next start plays normally
     g_wd_written = 1;
-    while (!g_wd_end) {
-        struct timespec ts = { 0, 100000000 };
-        nanosleep(&ts, NULL);
-    }
-    XamLoaderTerminateTitle();
     return NULL;
-}
-
-static void wd_reboot() {
-    HANDLE kernel = 0;
-    void* reboot = 0;
-    if (XexGetModuleHandle("xboxkrnl.exe", &kernel) == 0 && XexGetProcedureAddress(kernel, 0x28, &reboot) >= 0 && reboot)
-        ((void (*)(uint32_t))reboot)(1);   // HalReturnToFirmware(HalRebootRoutine)
 }
 
 void watchdog_fire(double stopped_at) {
     double fired = now_ms();
+    if (g_wd_test) g_wd_hold = 1;   // the game's frames stop here, as a freeze's
     wd_report(fired, stopped_at, "writing the report to default.log on the USB drive...");
     wd_draw();
     memcpy(g_wd_snap, g_wd_lines, sizeof(g_wd_snap));
     g_wd_snap_count = g_wd_count;
     __sync_synchronize();
     g_wd_go = 1;
-    double drawn = fired, end_asked = 0;
+    double drawn = fired;
     for (;;) {
         struct timespec ts = { 0, 250000000 };
         nanosleep(&ts, NULL);
         double now = now_ms();
         wd_sample(now);
         bool written = g_wd_written != 0;
-        double left = fired + WD_SHOW_MS - now;
-        if (end_asked == 0 && left <= 0) {
-            if (written) {
-                g_wd_end = 1;
-                end_asked = now;
-            } else {
-                wd_reboot();
-            }
-        }
-        if (end_asked != 0 && now - end_asked > WD_END_MS) wd_reboot();
         if (now - drawn >= 2000) {
             char status[WD_COLS + 1];
-            unsigned s = left > 0 ? (unsigned)(left / 1000) : 0;
             if (written)
-                snprintf(status, sizeof(status), "default.log written (the USB drive answers). The title ends in %u s.", s);
+                snprintf(status, sizeof(status), "default.log written. Take the photo, then hold the power button to turn the console off.");
             else
-                snprintf(status, sizeof(status), "default.log NOT written after %u s: the USB drive does not answer. Reboot in %u s.",
-                         (unsigned)((now - fired) / 1000), s);
+                snprintf(status, sizeof(status), "default.log not written yet (%u s). Take the photo, then hold the power button.",
+                         (unsigned)((now - fired) / 1000));
             wd_report(now, stopped_at, status);
             wd_draw();
             drawn = now;
@@ -3397,6 +3382,10 @@ void Renderer::take_asks() {
 }
 
 void Renderer::frame(const ch360_frame* f) {
+    while (g_wd_hold) {   // watchdogtest.txt: the watchdog fired; nothing more drawn, as in a freeze
+        struct timespec ts = { 0, 100000000 };
+        nanosleep(&ts, NULL);
+    }
     ++frame_no_;
     g_screen_frames = frame_no_;   // the watchdog's sign the screen moves
     double t0 = now_ms();
@@ -4306,10 +4295,22 @@ void host_report() {
          ch360_gc_memory(NULL, NULL) / 1024, g_gc_commits, g_gc_decommits, g_gc_made_room, (unsigned)(g_renderer->texture_bytes() >> 20), g_renderer->uploads, g_renderer->evictions,
          (unsigned)(g_renderer->stored_bytes() >> 20), (unsigned)(mi.arena >> 20), (unsigned)(mi.uordblks >> 20), g_renderer->ring_drops,
          g_audio_underruns, (unsigned)(ch360_mix_carried() / 48), g_tweens_drawn);
+    if (ch360_memmap_on) {
+        char mm[400];
+        ch360_memory_map(mm, sizeof(mm), 0);
+        logf("%s", mm);
+        memory_dip(f);   // the kernel's count of the title's pages by kind
+    }
     unsigned am[7];
     ch360_audio_memory(am);
     logf("audio memory: %u clips decoded %u KB (peak %u), compressed %u KB open + %u KB kept, stream buffers %u KB, %u decoders",
          am[0], am[1], am[2], am[3], am[4], am[5], am[6]);
+#ifdef CH360_PAGED
+    uint32_t pg[8];
+    ch360_page_stats(pg);
+    logf("code pages: %u groups loaded (%u KB read in %u ms, the slowest %u ms), %u evicted; %u KB in the region now "
+         "(most %u) of %u KB", pg[0], pg[1], pg[2], pg[3], pg[4], pg[5], pg[6], pg[7]);
+#endif
     g_renderer->gpu_wait_ms = g_renderer->present_ms = 0;
     g_report_due = false;
 }
@@ -4567,6 +4568,16 @@ extern "C" void ch360_plat_log(const char* text, size_t len) {
     flush_log(true);   // on the drive before the next check, which may stop the console
 #endif
 }
+// The log on the drive now (paging.c, before it stops the title).
+extern "C" void ch360_plat_log_flush(void) { flush_log(true); }
+#ifdef CH360_PAGED
+// A group of paged code loaded the first time (paging.c): the frame and scene, for tools/coverage.py --console-log
+// (the next build keeps the group's functions resident) and for a hitch's cause.
+extern "C" void ch360_page_note(unsigned group, unsigned bytes, unsigned ms) {
+    logf("CODEPAGE group %u (%u KB) in %u ms at frame %u, scene %s", group, bytes >> 10, ms, g_frames_seen,
+         ch360_learn_scene_name());
+}
+#endif
 
 // The wasm runtime's waits (poll_oneoff, wasi clocks) and sleeps, marked for
 // the heartbeat; a sleep over two seconds is logged (in hex).
@@ -4898,13 +4909,18 @@ int main() {
             fclose(q);
             q = NULL;
             g_wd_test = true;
-            logf("watchdogtest.txt: the watchdog shows its report 30 s after the first 600 frames, then ends the title");
+            logf("watchdogtest.txt: the watchdog shows its report 30 s after the first 600 frames and the game stops there (power off)");
         }
         if (q) fclose(q);
         if ((q = fopen("game:/nofold.txt", "rb")) != NULL) {
             fclose(q);
             ch360_fold_effects = 0;
             logf("nofold.txt: image effects over an empty layer are drawn as the game asks (Glumstone's geese)");
+        }
+        if ((q = fopen("game:/memmap.txt", "rb")) != NULL) {
+            fclose(q);
+            ch360_memmap_on = 1;
+            logf("memmap.txt: the player's memory in parts at each scene's start (MEMMAP) and in each report");
         }
         if ((q = fopen("game:/nodecommit.txt", "rb")) != NULL) {
             fclose(q);
@@ -4990,6 +5006,13 @@ int main() {
     g_stage = "game";
     ch360_frame_drain = 0;   // the log thread drains the player's output instead
     g_player_started = true;
+#ifdef CH360_PAGED
+    if (ch360_paging_init("game:/GameData/CODE.PAK") != 0) {
+        logf("stopping: the game's code that isn't in the XEX can't be read (GameData/CODE.PAK, from the same build)");
+        flush_log(true);
+        return 0;
+    }
+#endif
     int code = ch360_start(16, 0);
     g_quitting = true;
     save_drain();

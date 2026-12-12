@@ -75,6 +75,13 @@ mkdir -p "$ROOT/work/maps"
 cp "$OUT/cmake/cuphead360.map" "$ROOT/work/maps/$CRC.map"
 # The module's data segments, which the XEX reads from GameData at start (the C stage's file: this build's).
 [ ! -f "$PLAYER/PLAYER.DAT" ] || cp "$PLAYER/PLAYER.DAT" "$DST/$DAT"
+# The paged code (console/xsdk/paging.c), packed for this XEX: beside PLAYER.DAT in GameData. An old one goes.
+if [ -f "$PLAYER/paged/stubs.S" ] && [ "$TEST64" = OFF ]; then cp "$OUT/cmake/CODE.PAK" "$DST/CODE.PAK"; else rm -f "$DST/CODE.PAK"; fi
+# Its groups' method names by paging build (the console's CODEPAGE lines name groups: tools/import_learned.py).
+if [ -f "$PLAYER/paged/names.txt.gz" ]; then
+  PID=$(head -1 "$PLAYER/paged/paged.txt" | cut -d' ' -f2)
+  cp "$PLAYER/paged/names.txt.gz" "$ROOT/work/maps/paged_$PID.txt.gz"
+fi
 cp "$XSDK/LICENSE" "$DST/licenses/xsdk.txt"
 cp "$XSDK/THIRD_PARTY_NOTICES.md" "$DST/licenses/xsdk-third-party.md" 2>/dev/null || true
 cp "$VULKAN4XENON/LICENSE" "$DST/licenses/vulkan4xenon.txt"

@@ -16,6 +16,25 @@
 #include "ch360_host.h"
 
 static long frames_left = 3600, frame_no;
+
+#ifdef CH360_COVERAGE
+/* host_native_cov (build_console.py --coverage): each translated function's calls and the frame of its first, written
+   to CH360_COVERAGE_OUT (default coverage.bin) every 600 frames and at exit: pairs of little-endian u32 by index fN
+   (tools/coverage.py reads them; code paging pages what never ran). */
+#define CH360_COV_MAX (1u << 19)
+unsigned ch360_cov[CH360_COV_MAX], ch360_cov_first[CH360_COV_MAX], ch360_cov_frame;
+static void cov_write(void) {
+    const char* path = getenv("CH360_COVERAGE_OUT");
+    FILE* f = fopen(path && *path ? path : "coverage.bin", "wb");
+    unsigned i;
+    if (!f) return;
+    for (i = 0; i < CH360_COV_MAX; i++) {
+        fwrite(&ch360_cov[i], 4, 1, f);
+        fwrite(&ch360_cov_first[i], 4, 1, f);
+    }
+    fclose(f);
+}
+#endif
 static unsigned long draw_items, draw_vertices, views_seen, bad_lists, textures_files, textures_pixels;
 static unsigned long audio_frames;
 static FILE* wav;
@@ -155,6 +174,11 @@ int ch360_plat_frame_begin(void) {
         printf("[host] frame %ld: collector's blocks %u MB, %u MB of linear memory given back: %u of %u MB held (least %u); "
                "%lu decommits, %lu commits, %u failed\n", frame_no, reserved >> 10, out >> 10, held >> 10, ch360_memory_kb() >> 10,
                least >> 10, gc_decommits, gc_commits, fails);
+        if (ch360_memmap_on) {
+            char mm[400];
+            ch360_memory_map(mm, sizeof(mm), 1);
+            printf("[host] frame %ld: %s\n", frame_no, mm);
+        }
     }
     if (frame_no > 0 && frame_no % 600 == 0) {
         double secs = (double)(clock() - started) / CLOCKS_PER_SEC;
@@ -169,6 +193,14 @@ int ch360_plat_frame_begin(void) {
         fflush(stdout);
     }
     frame_no++;
+#ifdef CH360_COVERAGE
+    {
+        static int registered;
+        if (!registered) { registered = 1; atexit(cov_write); }
+        ch360_cov_frame = (unsigned)frame_no;
+        if (frame_no % 600 == 0 || frames_left <= 1) cov_write();
+    }
+#endif
     return frames_left-- > 0;
 }
 
@@ -479,6 +511,7 @@ int main(int argc, char** argv) {
     trace_dir = getenv("CH360_TRACE_TEX");
     if (getenv("CH360_TRACE_DRAWN")) drawn_trace = fopen(getenv("CH360_TRACE_DRAWN"), "w");
     if (getenv("CH360_GC_DECOMMIT") && atoi(getenv("CH360_GC_DECOMMIT")) == 0) ch360_gc_memory_off = 1;
+    if (getenv("CH360_MEMMAP") && atoi(getenv("CH360_MEMMAP")) != 0) ch360_memmap_on = 1;
     if (getenv("CH360_FOLD_EFFECTS") && atoi(getenv("CH360_FOLD_EFFECTS")) == 0) ch360_fold_effects = 0;
     if (getenv("CH360_TRACE_COVER")) ch360_cover_path = getenv("CH360_TRACE_COVER");
     if (getenv("CH360_TRACE_MISSES")) { extern int rm_trace_misses; rm_trace_misses = atoi(getenv("CH360_TRACE_MISSES")); }

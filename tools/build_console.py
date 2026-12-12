@@ -19,6 +19,7 @@ it local.
 import argparse
 import concurrent.futures
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -39,23 +40,33 @@ def run(cmd, **kw):
 def stage_native(a):
     if not os.path.exists(os.path.join(CDIR, "player.h")):
         sys.exit("no translated player: run tools/build_managed.py --stage wasm,c")
+    # --coverage: host_native_cov, each translated function counting its calls and the frame of its first
+    # (host_native.c CH360_COVERAGE; tools/coverage.py reads what it writes): copies of the player's C with a count at
+    # each function's start, objects of its own
+    cov = getattr(a, "coverage", False)
     build = os.path.join(OUT, "native")
-    objdir = os.path.join(build, "obj")
+    objdir = os.path.join(build, "obj_cov" if cov else "obj")
     os.makedirs(objdir, exist_ok=True)
     rt = os.path.join(SPIRE, "runtime")
     plat = "srt_plat_win32.c" if os.name == "nt" else "srt_plat_posix.c"
     sources = sorted(os.path.join(CDIR, f) for f in os.listdir(CDIR) if f.endswith(".c"))
+    # the paged functions' groups (tools/paging.py): the console loads them when called, the PC links them in
+    pdir = os.path.join(CDIR, "paged")
+    if os.path.isdir(pdir):
+        sources += sorted(os.path.join(pdir, f) for f in os.listdir(pdir) if f.endswith(".c"))
+    if cov:
+        sources = coverage_copies(sources, os.path.join(build, "c_cov"))
     sources += [os.path.join(rt, "src", f) for f in ("srt_core.c", "srt_wasi.c", "srt_wasi_p2.c", plat)]
     sources += [os.path.join(ROOT, "console", f) for f in ("ch360_imports.c", "ch360_ogg.c", "ch360_pack.c", "host_native.c")]
     # console/w2c2 first, as the console's build has it: its w2c2_base.h carries the accessors' base-pointer
     # twins the C stage writes (hoist_memory_base), so the PC check runs the same header.
     incs = [os.path.join(ROOT, "console", "w2c2"), os.path.join(rt, "include"), os.path.join(rt, "src"),
             os.path.join(SPIRE, "third_party", "w2c2", "w2c2"),
-            CDIR, os.path.join(ROOT, "console")]
+            CDIR, os.path.join(ROOT, "console")] + ([pdir] if os.path.isdir(pdir) else [])
     cc = a.cc or next((c for c in ("clang", "gcc", "cc") if shutil.which(c)), None)
     if not cc:
         sys.exit("no C compiler (clang or gcc)")
-    exe = os.path.join(build, "host_native" + (".exe" if os.name == "nt" else ""))
+    exe = os.path.join(build, ("host_native_cov" if cov else "host_native") + (".exe" if os.name == "nt" else ""))
 
     # The console's own headers (ch360_host.h's records) are part of every source's input: an object
     # older than one of them is rebuilt too (a stale host_native.o read the draw list with an old stride).
@@ -66,7 +77,7 @@ def stage_native(a):
         if os.path.exists(obj) and os.path.getmtime(obj) > max(os.path.getmtime(src), headers):
             return obj
         cmd = [cc, "-c", "-O" + a.opt, "-w", "-DW2C2_HOST_MEMORY", "-D_CRT_SECURE_NO_WARNINGS", "-fno-strict-aliasing"] + \
-              ["-I" + i for i in incs] + ["-o", obj, src]
+              (["-DCH360_COVERAGE"] if cov else []) + ["-I" + i for i in incs] + ["-o", obj, src]
         r = subprocess.run(cmd, capture_output=True, text=True)
         if r.returncode != 0:
             raise RuntimeError("%s:\n%s%s" % (os.path.basename(src), r.stdout, r.stderr))
@@ -80,13 +91,41 @@ def stage_native(a):
             objs.append(obj)
             if n % 5 == 0 or n == len(sources):
                 print("  %d/%d (%.0f s)" % (n, len(sources), time.time() - t0), flush=True)
-    link = [cc, "-o", exe] + objs
+    # the objects through a response file: the paged groups' ~950 paths pass Windows's 32 KB command line
+    rsp = os.path.join(build, ("link_cov" if cov else "link") + ".rsp")
+    with open(rsp, "w", encoding="utf-8") as f:
+        f.write("\n".join('"%s"' % o.replace("\\", "/") for o in objs) + "\n")
+    link = [cc, "-o", exe, "@" + rsp]
     if os.name == "nt":
         link += ["-Wl,/STACK:16777216"]
     else:
         link += ["-lm", "-lpthread"]
     run(link)
     print("%s (%d KB), %.0f s" % (exe, os.path.getsize(exe) // 1024, time.time() - t0))
+
+
+def coverage_copies(sources, dst):
+    """The player's function files copied to dst with a call count at each function's start (CH360_COV); the
+    other sources as they are. A copy newer than its source is kept."""
+    os.makedirs(dst, exist_ok=True)
+    sig = re.compile(r"(?m)^(\w+ f(\d+)\(wasmModuleInstance\* instance[^)]*\) \{)(\r?\n)")
+    out = []
+    for src in sources:
+        name = os.path.basename(src)
+        if not re.match(r"(m6_player\.s\d+(_cold)?|g\d+)\.c$", name):
+            out.append(src)
+            continue
+        cp = os.path.join(dst, name)
+        if not (os.path.exists(cp) and os.path.getmtime(cp) > os.path.getmtime(src)):
+            with open(src, "rb") as f:
+                text = f.read().decode("utf-8")
+            text = sig.sub(lambda m: m.group(1) + m.group(3) + "CH360_COV(%s);" % m.group(2) + m.group(3), text)
+            head = "extern unsigned ch360_cov[], ch360_cov_first[], ch360_cov_frame;\n" \
+                   "#define CH360_COV(n) do { if (!ch360_cov[n]++) ch360_cov_first[n] = ch360_cov_frame; } while (0)\n"
+            with open(cp, "wb") as f:
+                f.write((head + text).encode("utf-8"))
+        out.append(cp)
+    return out
 
 
 def stage_xsdk(a):
@@ -107,6 +146,7 @@ def main():
     ap.add_argument("--stage", default="native")
     ap.add_argument("--opt", default="1")
     ap.add_argument("--jobs", type=int, default=2)
+    ap.add_argument("--coverage", action="store_true", help="native stage: host_native_cov, each function's calls counted (tools/coverage.py)")
     ap.add_argument("--cc")
     ap.add_argument("--test64", action="store_true",
                     help="xsdk stage: the 64-bit test build (cuphead360_test.xex: its own log, Test64 logging every "

@@ -297,6 +297,12 @@ def copy_build(xex, to):
     os.makedirs(gd, exist_ok=True)
     shutil.copy2(xex, os.path.join(to, "default.xex"))
     shutil.copy2(pd, os.path.join(gd, "PLAYER.DAT"))
+    # the paged code (console/xsdk/paging.c), the same build's; none when the build pages nothing
+    cp = os.path.join(os.path.dirname(xex), "CODE.PAK")
+    if os.path.exists(cp):
+        shutil.copy2(cp, os.path.join(gd, "CODE.PAK"))
+    elif os.path.exists(os.path.join(gd, "CODE.PAK")):
+        os.remove(os.path.join(gd, "CODE.PAK"))
     lic = os.path.join(os.path.dirname(xex), "licenses")
     if os.path.isdir(lic):
         shutil.copytree(lic, os.path.join(to, "licenses"), dirs_exist_ok=True)
@@ -386,7 +392,7 @@ def main(argv=None):
                 shutil.rmtree(old)
     if os.path.isdir(gd):
         for f in os.listdir(gd):
-            if f.endswith(".PAK") and f not in packs:
+            if f.endswith(".PAK") and f not in packs and f != "CODE.PAK":   # CODE.PAK: the build's (copy_build)
                 removed += 1
                 if not a.dry_run:
                     os.remove(os.path.join(gd, f))
@@ -411,6 +417,10 @@ def main(argv=None):
     if not a.no_xex:
         need = os.path.getsize(a.xex) - (os.path.getsize(os.path.join(a.to, "default.xex"))
                                          if os.path.exists(os.path.join(a.to, "default.xex")) else 0)
+        code_pak = os.path.join(os.path.dirname(a.xex), "CODE.PAK")
+        if os.path.exists(code_pak):
+            need += os.path.getsize(code_pak) - (os.path.getsize(os.path.join(gd, "CODE.PAK"))
+                                                 if os.path.exists(os.path.join(gd, "CODE.PAK")) else 0)
     for sub, files in plans.items():
         for s, rel in files:
             d = os.path.join(gd, sub, rel)

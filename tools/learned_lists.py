@@ -53,9 +53,12 @@ def run(a, name, text, frames, root=None):
     os.makedirs(a.out, exist_ok=True)
     log = os.path.join(a.out, "learn_%s.log" % name)
     env = dict(os.environ, CH360_GUEST_ENV=GUEST_ENV)
+    if a.coverage:   # host_native_cov: this play's coverage file (tools/coverage.py merges them)
+        os.makedirs(a.coverage, exist_ok=True)
+        env["CH360_COVERAGE_OUT"] = os.path.join(os.path.abspath(a.coverage), "cov_%s.bin" % name)
     t0 = time.time()
     with open(log, "w", encoding="utf-8") as f:
-        subprocess.run([HOST, "--root", root, "--frames", str(frames), "--", "run", "--console", "1", "--data", "/GameData",
+        subprocess.run([os.path.abspath(a.host), "--root", root, "--frames", str(frames), "--", "run", "--console", "1", "--data", "/GameData",
                         "--save", "/save_learn", "--bot", "/bot_learn.txt"], stdout=f, stderr=subprocess.STDOUT, cwd=ROOT,
                        env=env, creationflags=0x08000000 if os.name == "nt" else 0)
     text = open(log, encoding="utf-8", errors="replace").read()
@@ -76,6 +79,9 @@ def main():
     ap.add_argument("--visit", type=int, default=2400)
     ap.add_argument("--out", default=os.path.join(ROOT, "work", "learn"))
     ap.add_argument("--jobs", type=int, default=1, help="levels played at once, each from a root of its own")
+    ap.add_argument("--host", default=HOST, help="the host to play with (host_native_cov.exe for --coverage)")
+    ap.add_argument("--coverage", help="a folder for each play's coverage file (host_native_cov.exe; tools/coverage.py)")
+    ap.add_argument("--no-lists", action="store_true", help="leave work/console/learned as it is (a coverage run)")
     a = ap.parse_args()
     levels = sw.LEVELS if a.levels == "all" else [x for x in a.levels.split(",") if x]
     scenes = [] if a.scenes == "none" else sw.SCENES if a.scenes == "all" else [x for x in a.scenes.split(",") if x]
@@ -100,6 +106,8 @@ def main():
 
     with concurrent.futures.ThreadPoolExecutor(len(roots)) as ex:
         list(ex.map(worker, range(len(roots))))
+    if a.no_lists:
+        return
     dst = os.path.join(ROOT, "work", "console", "learned")
     os.makedirs(dst, exist_ok=True)
     merged = {}

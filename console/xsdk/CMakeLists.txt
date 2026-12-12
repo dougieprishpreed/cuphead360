@@ -150,4 +150,44 @@ target_link_options(cuphead360 PRIVATE "-Wl,--wrap=srt_clock_wait_until,--wrap=s
     "-Wl,--wrap=srt_plat_open,--wrap=srt_plat_read,--wrap=srt_plat_seek")
 # The player's memory growth makes room from textures first (main.cpp).
 target_link_options(cuphead360 PRIVATE "-Wl,--wrap=srt_plat_commit")
+# Code paging (tools/paging.py, console/xsdk/paging.c; from cult360): the functions the PC's coverage runs over the
+# whole game never saw run are in groups of their own (paged/gNNNNN.c), compiled apart and packed into CODE.PAK
+# (page_pack.py) beside PLAYER.DAT; the XEX keeps a stub and a slot for each one called from outside its group, and
+# loads a group into the .jit region when one of its functions is first called.
+set(CH360_PAGED_DIR "${CH360_PLAYER_C}/paged")
+set(CH360_PAGE_REGION_MB 8 CACHE STRING "the region paged code is loaded into, MB")
+if(EXISTS "${CH360_PAGED_DIR}/stubs.S")
+    file(GLOB PAGED_SOURCES "${CH360_PAGED_DIR}/g*.c")
+    add_library(ch360_paged OBJECT ${PAGED_SOURCES})
+    target_include_directories(ch360_paged PRIVATE "${CONSOLE}/w2c2"
+        "${CH360_RUNTIME}/runtime/include" "${CH360_RUNTIME}/runtime/src" "${CH360_RUNTIME}/third_party/w2c2/w2c2"
+        "${CH360_PLAYER_C}" "${CH360_PAGED_DIR}" "${CONSOLE}")
+    target_compile_definitions(ch360_paged PRIVATE W2C2_HOST_MEMORY)
+    # one .text and one .rodata each (no merged constants shared between groups: page_pack.py lays out each alone)
+    target_compile_options(ch360_paged PRIVATE ${COMMON_FLAGS} -std=gnu99 -w -fno-asynchronous-unwind-tables
+        -fno-unwind-tables ${CH360_COLD_OPTIONS} -fno-function-sections -fno-data-sections)
+    set(PAGED_EXTERN "${CMAKE_CURRENT_BINARY_DIR}/paged_extern.ld")
+    add_custom_command(OUTPUT "${PAGED_EXTERN}"
+        COMMAND python3 "${CMAKE_CURRENT_LIST_DIR}/page_pack.py" extern
+            --objdir "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/ch360_paged.dir" --out "${PAGED_EXTERN}"
+            --list "${CH360_PAGED_DIR}/paged.txt"
+        DEPENDS $<TARGET_OBJECTS:ch360_paged> "${CMAKE_CURRENT_LIST_DIR}/page_pack.py" "${CH360_PAGED_DIR}/paged.txt"
+        COMMENT "paging: what the groups use from the XEX")
+    add_custom_target(ch360_paged_extern DEPENDS "${PAGED_EXTERN}")
+    add_dependencies(ch360_paged_extern ch360_paged)
+    add_dependencies(cuphead360 ch360_paged_extern)
+    target_link_options(cuphead360 PRIVATE "${PAGED_EXTERN}")
+    set_property(TARGET cuphead360 APPEND PROPERTY LINK_DEPENDS "${PAGED_EXTERN}")
+    target_sources(cuphead360 PRIVATE "${CH360_PAGED_DIR}/stubs.S" "${CONSOLE}/xsdk/paging.c" "${CONSOLE}/xsdk/paging_entry.S")
+    target_compile_definitions(cuphead360 PRIVATE CH360_PAGED)
+    target_include_directories(cuphead360 PRIVATE "${CH360_RUNTIME}/runtime/include")
+    set_source_files_properties("${CONSOLE}/xsdk/paging.c" PROPERTIES COMPILE_OPTIONS "-std=gnu99;-Wall;-Wextra;-Wno-unused-function"
+        COMPILE_DEFINITIONS "CH360_PAGE_REGION_MB=${CH360_PAGE_REGION_MB}")
+    add_custom_command(TARGET cuphead360 POST_BUILD
+        COMMAND python3 "${CMAKE_CURRENT_LIST_DIR}/page_pack.py" pack --elf "$<TARGET_FILE:cuphead360>"
+            --objdir "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/ch360_paged.dir" --list "${CH360_PAGED_DIR}/paged.txt"
+            --out "${CMAKE_CURRENT_BINARY_DIR}/CODE.PAK"
+        COMMENT "paging: CODE.PAK")
+    message(STATUS "cuphead360: code paging, ${CH360_PAGE_REGION_MB} MB region")
+endif()
 xsdk_add_xex(cuphead360 TITLE_ID ${CH360_TITLE_ID} NAME "Cuphead360")

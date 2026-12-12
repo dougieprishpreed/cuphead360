@@ -200,12 +200,25 @@ def stage_c(a):
     else:
         print("the -Os split is off (--no-cold-os): every function -O2")
     hook_gc_memory(cdir, LINKMAP)
+    # Code paging (tools/paging.py): the functions host_native_cov never saw run over the whole game (nor the console:
+    # its CODEPAGE lines, tools/coverage.py --console-log) go to paged/, loaded on the console when first called. --no-paged,
+    # or no list: every function in the XEX as before.
+    if a.no_paged or not os.path.exists(RAN_LIST):
+        print("code paging off (%s)" % ("--no-paged" if a.no_paged else "no " + RAN_LIST))
+        # an earlier build's groups would come back into the native and console builds
+        if os.path.isdir(os.path.join(cdir, "paged")):
+            shutil.rmtree(os.path.join(cdir, "paged"))
+    else:
+        import paging
+        paging.split_paged(cdir, RAN_LIST, function_names(LINKMAP, os.path.join(cdir, "player.h")), keep_names=GC_HOOKS)
     print(len([f for f in os.listdir(cdir) if f.endswith(".c")]), "C files in", cdir)
 
 
 # The translated functions' run-time weight (tools/hot_functions.py: sampled on host_native over every level), by
 # method name, which stays with a method across builds where its number (fN) does not.
 HOT_LIST = os.path.join(OUT, "hot_functions.txt")
+# The functions host_native_cov saw run, and those it didn't, by name (tools/coverage.py): tools/paging.py's list.
+RAN_LIST = os.path.join(OUT, "ran_functions.txt")
 LINKMAP = os.path.join(ROOT, "managed", "Cuphead360.Player", "obj", "Release", "net10.0", "wasi-wasm", "native",
                        "Cuphead360.Player.linkmap")
 
@@ -510,6 +523,8 @@ def main():
     ap.add_argument("--no-cold-os", action="store_true",
                     help="C stage: leave every function in its file (-O2), not the ones hot_functions.txt marks rarely "
                          "run in <file>_cold.c, which the console compiles -Os (10 MB less resident)")
+    ap.add_argument("--no-paged", action="store_true",
+                    help="C stage: no code paging (every function in the XEX), though ran_functions.txt exists")
     a = ap.parse_args()
     JOBS = a.jobs
     stages = STAGES if a.stage == "all" else a.stage.split(",")

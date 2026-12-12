@@ -135,6 +135,19 @@ library code start-up uses, writes every result to `cuphead360_test.txt`,
 and quits before the game reads the saves. `tools\t64_diff.py` compares
 that log with the same build's run on the PC.
 
+Code that never runs can stay on the drive (code paging; about 36 MB less
+resident on the console). This needs a list of the functions a whole
+playthrough runs: `python tools\build_console.py --stage native --coverage`
+builds a PC player that counts each function's calls,
+`python tools\learned_lists.py --host work\console\native\host_native_cov.exe
+--coverage work\cov --no-lists --jobs 4` plays every level and scene with it
+(about an hour), and `python tools\coverage.py work\cov\*.bin --out
+work\managed\ran_functions.txt` makes the list. With it the C stage moves the
+functions that never ran into `work\managed\c\paged\`, and the console build
+packs them into `CODE.PAK`, which goes in `GameData` beside `PLAYER.DAT`; the
+console loads a group of them the first time one is called. Without the list,
+or with `--no-paged`, nothing is paged and there is no `CODE.PAK`.
+
 **Check:** both commands end with `BUILD_MANAGED OK`, and
 `work\managed\c\player.h` exists with about 78 `.c` files beside it, and
 `PLAYER.DAT`.
@@ -302,10 +315,11 @@ exist.
 python tools\stage_console.py --to D:\cuphead360 --build-only
 ```
 
-It copies `default.xex`, `GameData\PLAYER.DAT` and `licenses\` there and
-makes `save\`. Then copy the whole `cuphead360` folder to the USB drive's
-`Apps` folder (`E:\Apps\cuphead360`). After a later build, run the same
-command and copy `default.xex` and `GameData\PLAYER.DAT` again.
+It copies `default.xex`, `GameData\PLAYER.DAT` (and `GameData\CODE.PAK` if
+the build paged code) and `licenses\` there and makes `save\`. Then copy the
+whole `cuphead360` folder to the USB drive's `Apps` folder
+(`E:\Apps\cuphead360`). After a later build, run the same command and copy
+`default.xex` and `GameData\PLAYER.DAT` (and `CODE.PAK`) again.
 
 **If you converted the data with the tools**, stage everything at once.
 With the USB drive as `E:`:
@@ -332,9 +346,9 @@ changed files again, so run the staging command once more before copying.
 
 **Check:** `E:\Apps\cuphead360` holds `default.xex`, `GameData\` (with
 `objects`, `fonts`, the `.PAK` files, `AUDIOINFO.BIN` and `PLAYER.DAT`),
-`licenses\` and `save\`. `default.xex` and `PLAYER.DAT` belong together:
-copy both after every build (the console stops at start, saying so in its
-log, if they come from different builds).
+`licenses\` and `save\`. `default.xex`, `PLAYER.DAT` and `CODE.PAK` (if the
+build made one) belong together: copy them after every build (the console
+stops at start, saying so in its log, if they come from different builds).
 
 ## 9. Play
 

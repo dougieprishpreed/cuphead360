@@ -400,7 +400,8 @@ def main():
         print("\nRemoving the working files...")
         shutil.rmtree(work, ignore_errors=True)
     print("\nDone in %.0f min. %s holds the game data." % ((time.time() - t_all) / 60, out))
-    print("Add your own build: default.xex in cuphead360, PLAYER.DAT in cuphead360\\GameData and the licenses folder\n"
+    print("Add your own build: default.xex in cuphead360, PLAYER.DAT (and CODE.PAK, if your build made one) in\n"
+          "cuphead360\\GameData and the licenses folder\n"
           "(docs/BUILDING.md, \"Put it on the USB drive\"), then copy cuphead360 to the drive's Apps folder.")
     return finish(0, pause)
 
