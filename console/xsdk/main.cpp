@@ -93,7 +93,21 @@ void trace_line(unsigned ms);
 // thread's), the log thread's ticks and what it is doing, the texture loader's finished jobs, the audio thread's turns.
 volatile unsigned g_screen_frames = 0, g_log_ticks = 0, g_texload_done = 0, g_audio_ticks = 0;
 volatile const char* g_log_stage = "starting";
-volatile unsigned g_low_free_mb = ~0u;   // the least free memory since the last heartbeat (the watchdog samples it)
+volatile unsigned g_low_free_mb = ~0u;   // the least free memory since the last heartbeat (the memory sampler's)
+volatile unsigned g_last_free_mb = 0;    // its latest sample (the watchdog's report reads it: no kernel call there)
+// Each hardware thread's file call under way (0-5: the runtime's opens and reads, which the packs' reads for the texture
+// loader and the clip reader go through too; 6: the log thread's writes): when it began (ms; 0 none), what, its bytes.
+// The fifty-second, fifty-third and fifty-fifth runs froze with the log ending mid-load, the texture loader and the
+// game reading the drive: a call that never returned shows here with its age in the watchdog's report.
+const unsigned IO_SLOTS = 7, IO_LOG_SLOT = 6;
+volatile double g_io_since[IO_SLOTS];
+volatile const char* g_io_kind[IO_SLOTS];
+volatile unsigned g_io_len[IO_SLOTS];
+// The renderer's lock: the hardware thread that took it last and when (held now: that thread holds it).
+volatile unsigned g_gpu_owner = ~0u;
+volatile double g_gpu_owned_at = 0;
+volatile unsigned g_swap_images = 0;     // the swapchain's front buffers (the watchdog writes its report into each)
+double now_ms();
 volatile bool g_quitting = false;        // Back + Start, or the player's end: frames stop on purpose
 unsigned g_log_dropped = 0;             // lines left out past LOG_QUEUE_MAX
 // Lines queued at most: past it they are left out (counted) rather than written during play.
@@ -118,13 +132,20 @@ void flush_log(bool sync = false) {
     }
     pthread_mutex_unlock(&g_log_lock);
     if (lines.empty()) return;
+    g_io_len[IO_LOG_SLOT] = (unsigned)lines.size();
+    g_io_kind[IO_LOG_SLOT] = "writing the log";
+    g_io_since[IO_LOG_SLOT] = now_ms();
     if (!g_log_file) g_log_file = fopen(CH360_LOG_PATH, "ab");
     if (g_log_file) {
         fwrite(lines.data(), 1, lines.size(), g_log_file);
         fflush(g_log_file);
         // On the drive even if the console freezes next (a hang; a CPU fault ends the title: fault_handler).
-        if (sync) fsync(fileno(g_log_file));
+        if (sync) {
+            g_io_kind[IO_LOG_SLOT] = "syncing the log";
+            fsync(fileno(g_log_file));
+        }
     }
+    g_io_since[IO_LOG_SLOT] = 0;
 }
 
 void logf(const char* fmt, ...);
@@ -371,33 +392,147 @@ int32_t fault_handler(uint32_t first, uint32_t, uint32_t, uint32_t) {
 
 // ------------------------------------------------------------ the watchdog
 
-// The fifty-second and fifty-third runs froze at the same point (a fresh boot, Inkwell Hell's map to the third
-// island's, its pages read ahead with textures near 225 MB): the picture stopped, the power button; the log stopped
-// with it (no STALL line, so the log thread stopped too) and no FAULT line. A thread on hardware thread 1, which
-// nothing else uses, watches the frames the renderer begins (the game's and the replay thread's, which keeps the
-// loading screen moving through every hold-up). None for WATCHDOG_MS past the boot and it writes where every thread
-// is straight to default.log (xsdk_log_write: NtWriteFile under the log's own lock, no newlib heap, which a stuck
-// thread may hold), then cuphead360.txt's lines not yet written when their lock is free, closes the log (its lines
-// reach the drive) and ends the title: back to the dashboard. No WATCHDOG lines after a freeze means the console
-// itself stopped (the kernel or the drive), not the title's threads. It also samples free memory every 200 ms for
-// the heartbeat's least since the last. 30 s: the longest picture held still in the logged runs (hw38-hw52) was a
-// scene's activation with nothing drawn, 7.2 s (Chess castle, hw44); the replay thread draws through loads' hold-ups.
+// The fifty-second, fifty-third and fifty-fifth runs froze on a map's loading screen (the island-to-island trips, twice
+// right after the boot): the picture stopped, the log stopped with it (no STALL line), no FAULT line, and the watchdog
+// of 738077c wrote nothing and never ended the title. Either the console itself stopped (the CPU, the kernel), or the
+// USB drive stopped answering: every thread that reads or writes it waits (the log thread, the watchdog's first
+// write to default.log on the same drive, the replay thread when a kept frame's page has to be read again under the
+// renderer's lock). The log on that drive can't tell the two apart, so this watchdog's report doesn't need it:
+// - A thread on hardware thread 1, which nothing else uses, only sleeps and reads the other threads' counters and
+//   stages (no kernel calls: the memory sampler below makes those). Nothing drawn for WATCHDOG_MS past the boot's
+//   first 600 frames (the game's frames and the replay thread's, which keeps the loading screen moving through every
+//   hold-up), and it writes its report into the console's front buffers with the CPU: on the screen whatever the GPU
+//   and the drive do. Each thread's stage and how long since it changed, the file calls under way and their age, the
+//   renderer's lock and its holder, memory. Redrawn every 2 s.
+// - A writer thread, made at the start, writes the report and cuphead360.txt's unwritten lines to default.log
+//   (xsdk_log_write) and closes it; the screen says whether that finished.
+// - 45 s later the title ends (XamLoaderTerminateTitle, on the writer thread); if the log never finished, or the title
+//   hasn't ended 10 s after that, the console reboots (HalReturnToFirmware, the kernel's export 0x28, routine 1).
+// What the user sees then names the case: the report on screen means the CPU runs; "written" means the drive answers;
+// no report at all means the console itself stopped.
+// 30 s: the longest picture held still in the logged runs (hw38-hw52) was a scene's activation with nothing drawn,
+// 7.2 s (Chess castle, hw44); the replay thread draws through loads' hold-ups.
 const double WATCHDOG_MS = 30000;
-void watchdog_report(unsigned ms) {
-    unsigned free_mb, total_mb;
-    memory_mb(&free_mb, &total_mb);
+const double WD_SHOW_MS = 45000, WD_END_MS = 10000;
+// watchdogtest.txt beside the XEX: it fires 30 s after the first 600 frames whatever is drawn (to see its report once;
+// the writer deletes the file, so the next start plays normally).
+bool g_wd_test = false;
+
+#include "watchdog_font.h"
+
+const unsigned WD_W = 1280, WD_H = 720, WD_COLS = WD_W / 10, WD_ROWS = 34;
+const uint32_t WD_BLACK = 0x000000FFu, WD_WHITE = 0xFFFFFFFFu;   // as the display reads a word (xsdk's present.c)
+char g_wd_lines[WD_ROWS][WD_COLS + 1], g_wd_snap[WD_ROWS][WD_COLS + 1];   // the screen's, the writer's copy
+unsigned g_wd_count = 0, g_wd_snap_count = 0, g_wd_len[WD_ROWS];
+volatile int g_wd_go = 0, g_wd_written = 0, g_wd_end = 0;
+
+static void wd_line(const char* fmt, ...) {
+    if (g_wd_count >= WD_ROWS) return;
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(g_wd_lines[g_wd_count], WD_COLS + 1, fmt, ap);   // integers and strings only: no allocation
+    va_end(ap);
+    ++g_wd_count;
+}
+
+// One front buffer: its frame's 1280x720 in Xenos's tiled layout, 4 bytes a pixel (xsdk_tiled_2d, xsdk's tiled.c).
+extern "C" uint32_t xsdk_tiled_2d(uint32_t x, uint32_t y, uint32_t pitch_texels, uint32_t bytes_per_texel_log2);
+static void wd_draw_into(volatile uint32_t* px) {
+    const unsigned rows_h = WD_ROWS * 20 + 8;
+    for (unsigned y = 0; y < rows_h && y < WD_H; ++y)
+        for (unsigned x = 0; x < WD_W; ++x) {
+            uint32_t color = WD_BLACK;
+            if (y >= 4 && y < 4 + WD_ROWS * 20) {
+                unsigned row = (y - 4) / 20, gy = (y - 4) % 20, col = x / 10, gx = x % 10;
+                if (row < g_wd_count && col < g_wd_len[row]) {
+                    unsigned char c = (unsigned char)g_wd_lines[row][col];
+                    if (c >= 0x20 && c < 0x7F && (g_wd_font[c - 0x20][gy] << gx & 0x8000))
+                        color = WD_WHITE;
+                }
+            }
+            px[xsdk_tiled_2d(x, y, WD_W, 2) >> 2] = color;
+        }
+    __sync_synchronize();
+}
+
+static void wd_draw() {
+    for (unsigned r = 0; r < g_wd_count; ++r) g_wd_len[r] = (unsigned)strlen(g_wd_lines[r]);
+    unsigned n = g_swap_images < 3 ? g_swap_images : 3;
+    for (unsigned i = 0; i < n; ++i) {
+        volatile uint32_t* px = xsdk_present_pixels(xsdk_present_buffer_address(i));
+        if (px) wd_draw_into(px);
+    }
+}
+
+// The report's lines: each thread's stage and how long since the watchdog saw it change (its samples every 200 ms).
+struct WdSeen {
+    const volatile void* what;
+    unsigned count;
+    double since;
+};
+WdSeen g_wd_game, g_wd_replay, g_wd_loader, g_wd_clip, g_wd_log, g_wd_audio;
+static void wd_note(WdSeen& s, const volatile void* what, unsigned count, double now) {
+    if (s.since == 0 || s.what != what || s.count != count) {
+        s.what = what;
+        s.count = count;
+        s.since = now;
+    }
+}
+static void wd_sample(double now) {
+    wd_note(g_wd_game, g_stage, g_frames_seen, now);
+    wd_note(g_wd_replay, g_replay_stage, g_screen_frames, now);
+    wd_note(g_wd_loader, NULL, g_texload_done, now);
+    wd_note(g_wd_clip, ch360_clip_reader_stage, 0, now);
+    wd_note(g_wd_log, g_log_stage, g_log_ticks, now);
+    wd_note(g_wd_audio, NULL, g_audio_ticks, now);
+}
+
+static void wd_report(double now, double stopped_at, const char* status) {
+    g_wd_count = 0;
+    if (g_wd_test)
+        wd_line("CUPHEAD360 WATCHDOG TEST (watchdogtest.txt): this is how a freeze's report looks. Delete the file after.");
+    else
+        wd_line("CUPHEAD360 WATCHDOG: nothing drawn for %u s. Please take a photo of this screen.",
+                (unsigned)((now - stopped_at) / 1000));
+    wd_line("build %.12s; game frame %u, screen frame %u; clock %u s", CH360_GIT_COMMIT, g_frames_seen, g_screen_frames,
+            (unsigned)(now / 1000));
+    wd_line("game thread: %.80s (%u ms)", (const char*)g_stage, (unsigned)(now - g_wd_game.since));
+    wd_line("replay thread: %.80s (%u ms)", (const char*)g_replay_stage, (unsigned)(now - g_wd_replay.since));
+    wd_line("texture loader: %.79s (%u done; %u ms since one)", g_texload_what, g_texload_done, (unsigned)(now - g_wd_loader.since));
+    wd_line("clip reader: %.60s (%u ms)", (const char*)ch360_clip_reader_stage, (unsigned)(now - g_wd_clip.since));
+    wd_line("log thread: %.60s (tick %u; %u ms)", (const char*)g_log_stage, g_log_ticks, (unsigned)(now - g_wd_log.since));
+    wd_line("audio thread: turn %u (%u ms since one)", g_audio_ticks, (unsigned)(now - g_wd_audio.since));
     bool gpu_free = pthread_mutex_trylock(&g_gpu_lock) == 0;
     if (gpu_free) pthread_mutex_unlock(&g_gpu_lock);
-    xsdk_log_write("WATCHDOG: nothing drawn for %u ms (game frame %u, renderer frame %u); ending the title", ms, g_frames_seen,
-                   g_screen_frames);
-    xsdk_log_write("WATCHDOG: game thread: %.80s; replay thread: %.80s; texture loader: %.79s (%u done); clip reader: %.80s",
-                   (const char*)g_stage, (const char*)g_replay_stage, g_texload_what, g_texload_done,
-                   (const char*)ch360_clip_reader_stage);
-    xsdk_log_write("WATCHDOG: log thread: %.60s (tick %u); audio thread turn %u; renderer lock %s; fault %u",
-                   (const char*)g_log_stage, g_log_ticks, g_audio_ticks, gpu_free ? "free" : "held", g_in_fault);
-    xsdk_log_write("WATCHDOG: %u MB free (at least %u since the last heartbeat), player %u MB, textures %u MB; last opened %.71s",
-                   free_mb, g_low_free_mb < free_mb ? g_low_free_mb : free_mb, ch360_memory_kb() / 1024,
-                   (unsigned)(g_texture_bytes >> 20), g_last_open);
+    if (gpu_free)
+        wd_line("renderer lock: free");
+    else
+        wd_line("renderer lock: held by hardware thread %u, taken %u ms ago", g_gpu_owner, (unsigned)(now - g_gpu_owned_at));
+    static const char* const slot_names[IO_SLOTS] = { "game (hw 0)", "hw 1", "texture loader (hw 2)", "replay (hw 3)",
+                                                      "audio (hw 4)", "clip reader/saves (hw 5)", "log thread" };
+    unsigned busy = 0;
+    for (unsigned i = 0; i < IO_SLOTS; ++i) {
+        double since = g_io_since[i];
+        if (since == 0) continue;
+        ++busy;
+        wd_line("file call under way: %s %.20s, %u bytes, for %u ms", slot_names[i], (const char*)g_io_kind[i], g_io_len[i],
+                (unsigned)(now - since));
+    }
+    if (!busy) wd_line("file calls under way: none");
+    wd_line("memory: %u MB free (last sample), player %u MB, textures %u MB; fault %u", g_last_free_mb, ch360_memory_kb() / 1024,
+            (unsigned)(g_texture_bytes >> 20), g_in_fault);
+    wd_line("last opened: %.70s", g_last_open);
+    wd_line("%s", status);
+}
+
+// The writer: made at the start (no thread is made once the title is stuck: that allocates), it waits for the watchdog.
+void* wd_writer(void*) {
+    xsdk_thread_move(1);
+    while (!g_wd_go) {
+        struct timespec ts = { 0, 100000000 };
+        nanosleep(&ts, NULL);
+    }
+    for (unsigned i = 0; i < g_wd_snap_count; ++i) xsdk_log_write("WATCHDOG: %s", g_wd_snap[i]);
     if (pthread_mutex_trylock(&g_log_lock) == 0) {
         xsdk_log_write("WATCHDOG: cuphead360.txt's lines not yet written (%u bytes) follow", (unsigned)g_log_queue.size());
         if (!g_log_queue.empty()) xsdk_log_write_bytes(g_log_queue.data(), g_log_queue.size());
@@ -406,10 +541,64 @@ void watchdog_report(unsigned ms) {
         xsdk_log_write("WATCHDOG: the log's lock is held: cuphead360.txt's last lines stay unwritten");
     }
     xsdk_log_close();
+    if (g_wd_test) remove("game:/watchdogtest.txt");   // once: the next start plays normally
+    g_wd_written = 1;
+    while (!g_wd_end) {
+        struct timespec ts = { 0, 100000000 };
+        nanosleep(&ts, NULL);
+    }
     XamLoaderTerminateTitle();
+    return NULL;
 }
 
-// Free memory under this, the watchdog's sample logs what holds the title's pages (once, and again each 2 MB lower,
+static void wd_reboot() {
+    HANDLE kernel = 0;
+    void* reboot = 0;
+    if (XexGetModuleHandle("xboxkrnl.exe", &kernel) == 0 && XexGetProcedureAddress(kernel, 0x28, &reboot) >= 0 && reboot)
+        ((void (*)(uint32_t))reboot)(1);   // HalReturnToFirmware(HalRebootRoutine)
+}
+
+void watchdog_fire(double stopped_at) {
+    double fired = now_ms();
+    wd_report(fired, stopped_at, "writing the report to default.log on the USB drive...");
+    wd_draw();
+    memcpy(g_wd_snap, g_wd_lines, sizeof(g_wd_snap));
+    g_wd_snap_count = g_wd_count;
+    __sync_synchronize();
+    g_wd_go = 1;
+    double drawn = fired, end_asked = 0;
+    for (;;) {
+        struct timespec ts = { 0, 250000000 };
+        nanosleep(&ts, NULL);
+        double now = now_ms();
+        wd_sample(now);
+        bool written = g_wd_written != 0;
+        double left = fired + WD_SHOW_MS - now;
+        if (end_asked == 0 && left <= 0) {
+            if (written) {
+                g_wd_end = 1;
+                end_asked = now;
+            } else {
+                wd_reboot();
+            }
+        }
+        if (end_asked != 0 && now - end_asked > WD_END_MS) wd_reboot();
+        if (now - drawn >= 2000) {
+            char status[WD_COLS + 1];
+            unsigned s = left > 0 ? (unsigned)(left / 1000) : 0;
+            if (written)
+                snprintf(status, sizeof(status), "default.log written (the USB drive answers). The title ends in %u s.", s);
+            else
+                snprintf(status, sizeof(status), "default.log NOT written after %u s: the USB drive does not answer. Reboot in %u s.",
+                         (unsigned)((now - fired) / 1000), s);
+            wd_report(now, stopped_at, status);
+            wd_draw();
+            drawn = now;
+        }
+    }
+}
+
+// Free memory under this, the memory sampler logs what holds the title's pages (once, and again each 2 MB lower,
 // until free is DIP_LOG_MB + 8 again). The fifty-fourth run's trip from Inkwell Hell to the third island dipped from 25
 // to 13 MB free just after the map loaded, the textures and the player's memory unchanged, where the fifty-second and
 // fifty-third runs froze: the kernel's own count says which kind of page took it.
@@ -435,17 +624,17 @@ static void memory_dip(unsigned free_mb) {
 #undef DIP_MB
 }
 
-void* watchdog(void*) {
+// The memory sampler (hardware thread 1 with the watchdog): free memory every 200 ms for the heartbeat's least since
+// the last and the watchdog's report, and the dip lines. Its kernel calls are kept off the watchdog's thread.
+void* memory_sampler(void*) {
     xsdk_thread_move(1);
-    unsigned seen = g_screen_frames;
-    double moved = now_ms();
     unsigned dip_logged = ~0u;
     for (;;) {
         struct timespec ts = { 0, 200000000 };
         nanosleep(&ts, NULL);
-        double now = now_ms();
         unsigned free_mb, total_mb;
         memory_mb(&free_mb, &total_mb);
+        g_last_free_mb = free_mb;
         if (free_mb < g_low_free_mb) g_low_free_mb = free_mb;
         if (free_mb < DIP_LOG_MB && free_mb + 2 <= dip_logged && g_frames_seen > 0) {
             dip_logged = free_mb;
@@ -453,14 +642,27 @@ void* watchdog(void*) {
         } else if (free_mb >= DIP_LOG_MB + 8) {
             dip_logged = ~0u;
         }
+    }
+    return NULL;
+}
+
+void* watchdog(void*) {
+    xsdk_thread_move(1);
+    unsigned seen = g_screen_frames;
+    double moved = now_ms();
+    for (;;) {
+        struct timespec ts = { 0, 200000000 };
+        nanosleep(&ts, NULL);
+        double now = now_ms();
+        wd_sample(now);
         // armed once the title's first 600 frames are past (the boot's loads), never at a quit
-        if (g_screen_frames != seen || g_frames_seen < 600 || g_quitting) {
+        if ((g_screen_frames != seen && !g_wd_test) || g_frames_seen < 600 || g_quitting) {
             seen = g_screen_frames;
             moved = now;
             continue;
         }
         if (now - moved >= WATCHDOG_MS) {
-            watchdog_report((unsigned)(now - moved));
+            watchdog_fire(moved);
             return NULL;
         }
     }
@@ -1270,6 +1472,7 @@ bool Renderer::init() {
     vkGetSwapchainImagesKHR(dev_, swapchain_, &count, NULL);
     images_.resize(count);
     vkGetSwapchainImagesKHR(dev_, swapchain_, &count, &images_[0]);
+    g_swap_images = count;
 
     // The sprite masks' stencil: a D24S8 target beside the colour (vulkan4xenon
     // keeps it in eDRAM, where both fit at 1280x720 and one sample).
@@ -3751,7 +3954,11 @@ Renderer* g_renderer = NULL;
 // (the eighteenth and nineteenth runs). The renderer is used by one thread at a time (g_gpu_lock).
 pthread_mutex_t g_gpu_lock = PTHREAD_MUTEX_INITIALIZER;
 struct GpuLock {
-    GpuLock() { pthread_mutex_lock(&g_gpu_lock); }
+    GpuLock() {
+        pthread_mutex_lock(&g_gpu_lock);
+        g_gpu_owner = xsdk_thread_hardware_thread();
+        g_gpu_owned_at = now_ms();
+    }
     ~GpuLock() { pthread_mutex_unlock(&g_gpu_lock); }
 };
 const unsigned RECORD = 64;            // slots over the hourglass's cycle (~35 ms each for its 2.2 s)
@@ -3915,6 +4122,8 @@ void* replay_thread(void*) {
         nanosleep(&ts, NULL);
         g_replay_stage = "waiting for the renderer";
         pthread_mutex_lock(&g_gpu_lock);
+        g_gpu_owner = xsdk_thread_hardware_thread();
+        g_gpu_owned_at = now_ms();
         g_replay_stage = "checking";
         if (g_tw_ready) {
             g_replay_stage = "drawing the frame in between";
@@ -4480,8 +4689,32 @@ static bool save_path(const char* path) {
 
 // The runtime's file calls, counted and timed for the heartbeat.
 extern "C" int __real_srt_plat_open(const char* path, int flags, void** out);
+// The hardware thread's slot for its file calls (g_io_since).
+static unsigned io_slot() {
+    unsigned h = xsdk_thread_hardware_thread();
+    return h < IO_LOG_SLOT ? h : IO_LOG_SLOT - 1;
+}
+// The game thread's stage while one of its file calls runs: the texture loader's and the clip reader's reads come
+// through here too, and set the game's stage (the heartbeats' "runtime: reading a file" was at times theirs).
+struct IoStage {
+    unsigned slot;
+    const char* prev;
+    IoStage(const char* stage, const char* kind, unsigned len) : slot(io_slot()), prev(NULL) {
+        if (slot == 0) {
+            prev = (const char*)g_stage;
+            g_stage = stage;
+        }
+        g_io_kind[slot] = kind;
+        g_io_len[slot] = len;
+        g_io_since[slot] = now_ms();
+    }
+    ~IoStage() {
+        g_io_since[slot] = 0;
+        if (prev) g_stage = prev;
+    }
+};
 extern "C" int __wrap_srt_plat_open(const char* path, int flags, void** out) {
-    Stage stage("runtime: opening a file");
+    IoStage stage("runtime: opening a file", "opening a file", 0);
     if (g_save_thread && save_path(path)) save_drain();   // a save still waiting is on the drive first
     ++g_io_opens;
     if (path) {
@@ -4495,7 +4728,7 @@ extern "C" int __wrap_srt_plat_open(const char* path, int flags, void** out) {
 }
 extern "C" int __real_srt_plat_read(void* f, void* buf, size_t len, size_t* done);
 extern "C" int __wrap_srt_plat_read(void* f, void* buf, size_t len, size_t* done) {
-    Stage stage("runtime: reading a file");
+    IoStage stage("runtime: reading a file", "reading a file", (unsigned)len);
     ++g_io_reads;
     double t0 = now_ms();
     int r = __real_srt_plat_read(f, buf, len, done);
@@ -4524,6 +4757,8 @@ static bool gpu_lock_within(unsigned ms) {
         struct timespec ts = { 0, 1000000 };
         nanosleep(&ts, NULL);
     }
+    g_gpu_owner = xsdk_thread_hardware_thread();
+    g_gpu_owned_at = now_ms();
     return true;
 }
 extern "C" int __wrap_srt_plat_commit(void* base, unsigned long long from, unsigned long long to) {
@@ -4659,6 +4894,12 @@ int main() {
             logf("loadtrace.txt: under the loading screen and in a stall, a TRACE line every 100 ms and the log synced "
                  "with it (the drive's time goes to it: loads take a little longer)");
         }
+        if ((q = fopen("game:/watchdogtest.txt", "rb")) != NULL) {
+            fclose(q);
+            q = NULL;
+            g_wd_test = true;
+            logf("watchdogtest.txt: the watchdog shows its report 30 s after the first 600 frames, then ends the title");
+        }
         if (q) fclose(q);
         if ((q = fopen("game:/nofold.txt", "rb")) != NULL) {
             fclose(q);
@@ -4730,6 +4971,9 @@ int main() {
         pthread_create(&rth, NULL, replay_thread, NULL);
         pthread_t wth;
         pthread_create(&wth, NULL, watchdog, NULL);
+        pthread_t mth, wrth;
+        pthread_create(&mth, NULL, memory_sampler, NULL);
+        pthread_create(&wrth, NULL, wd_writer, NULL);
     }
     if (xsdk_audio_open(0) == 0) {
         g_audio_open = true;
