@@ -40,11 +40,21 @@ static void lock(void) {
 
 static void unlock(void) { __sync_lock_release(&g_lock); }
 
+/* main.cpp marks each kernel memory call on its hardware thread (the watchdog's report, the black box) */
+double ch360_mm_begin(const char* kind, const char** prev_kind);
+void ch360_mm_end(const char* prev_kind, double prev_since);
+
 static void* pages(size_t n) {
     void* p = NULL;
     uint32_t size = (uint32_t)n;
-    if (n > 0x7FFFFFFFu || !NT_SUCCESS(NtAllocateVirtualMemory(&p, &size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, 0)))
-        return NULL;
+    const char* prev_kind;
+    double prev_since;
+    NTSTATUS st;
+    if (n > 0x7FFFFFFFu) return NULL;
+    prev_since = ch360_mm_begin("big block: committing", &prev_kind);
+    st = NtAllocateVirtualMemory(&p, &size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, 0);
+    ch360_mm_end(prev_kind, prev_since);
+    if (!NT_SUCCESS(st)) return NULL;
     lock();
     int i;
     for (i = 0; i < MAX_BIG && g_big[i].p; ++i) {
@@ -85,7 +95,10 @@ static int big_block(void* p, size_t* n, int take) {
 
 static void release(void* p) {
     uint32_t none = 0;
+    const char* prev_kind;
+    double prev_since = ch360_mm_begin("big block: releasing", &prev_kind);
     NtFreeVirtualMemory(&p, &none, MEM_RELEASE, 0);
+    ch360_mm_end(prev_kind, prev_since);
 }
 
 size_t spire_big_bytes(void) { return g_bytes; }

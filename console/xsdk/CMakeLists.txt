@@ -150,6 +150,8 @@ target_link_options(cuphead360 PRIVATE "-Wl,--wrap=srt_clock_wait_until,--wrap=s
     "-Wl,--wrap=srt_plat_open,--wrap=srt_plat_read,--wrap=srt_plat_seek")
 # The player's memory growth makes room from textures first (main.cpp).
 target_link_options(cuphead360 PRIVATE "-Wl,--wrap=srt_plat_commit")
+# vulkan4xenon's GPU memory calls marked per hardware thread for the watchdog's report and the black box (main.cpp).
+target_link_options(cuphead360 PRIVATE "-Wl,--wrap=xsdk_gpu_alloc,--wrap=xsdk_gpu_free")
 # Code paging (tools/paging.py, console/xsdk/paging.c; from cult360): the functions the PC's coverage runs over the
 # whole game never saw run are in groups of their own (paged/gNNNNN.c), compiled apart and packed into CODE.PAK
 # (page_pack.py) beside PLAYER.DAT; the XEX keeps a stub and a slot for each one called from outside its group, and

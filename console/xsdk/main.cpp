@@ -107,6 +107,17 @@ volatile unsigned g_io_len[IO_SLOTS];
 volatile unsigned g_gpu_owner = ~0u;
 volatile double g_gpu_owned_at = 0;
 volatile unsigned g_swap_images = 0;     // the swapchain's front buffers (the watchdog writes its report into each)
+// Each hardware thread's call into the kernel's memory manager under way (counting free memory, the GPU's memory, the
+// player's and the collector's pages, big blocks): when it began (ms; 0 none) and what. The watchdog's report and the
+// black box show one that never returned.
+const unsigned MM_SLOTS = 6;
+volatile double g_mm_since[MM_SLOTS];
+volatile const char* g_mm_kind[MM_SLOTS];
+// The save writer's step and since when (ms; 0 idle): the island freezes each came just after a save began.
+volatile const char* g_save_stage = "no save yet";
+volatile double g_save_since = 0;
+volatile unsigned g_saves_begun = 0;
+volatile double g_sampler_at = 0;        // the memory sampler's last sample (ms)
 double now_ms();
 volatile bool g_quitting = false;        // Back + Start, or the player's end: frames stop on purpose
 unsigned g_log_dropped = 0;             // lines left out past LOG_QUEUE_MAX
@@ -295,10 +306,29 @@ double now_ms() {
     return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec / 1e6;
 }
 
+// A kernel memory call marked on its hardware thread for its length (the one it interrupted put back after).
+struct MmStage {
+    unsigned slot;
+    const char* prev_kind;
+    double prev_since;
+    explicit MmStage(const char* kind) : slot(xsdk_thread_hardware_thread()), prev_kind(NULL), prev_since(0) {
+        if (slot >= MM_SLOTS) return;
+        prev_kind = (const char*)g_mm_kind[slot];
+        prev_since = g_mm_since[slot];
+        g_mm_kind[slot] = kind;
+        g_mm_since[slot] = now_ms();
+    }
+    ~MmStage() {
+        if (slot >= MM_SLOTS) return;
+        g_mm_kind[slot] = prev_kind;
+        g_mm_since[slot] = prev_since;
+    }
+};
 void memory_mb(unsigned* free_mb, unsigned* total_mb) {
     MM_QUERY_STATISTICS_RESULT st;
     memset(&st, 0, sizeof(st));
     st.size = sizeof(st);
+    MmStage stage("counting free memory");
     if (!NT_SUCCESS(MmQueryStatistics(&st))) {
         *free_mb = *total_mb = 0;
         return;
@@ -403,22 +433,31 @@ int32_t fault_handler(uint32_t first, uint32_t, uint32_t, uint32_t) {
 // USB drive stopped answering: every thread that reads or writes it waits (the log thread, the watchdog's first
 // write to default.log on the same drive, the replay thread when a kept frame's page has to be read again under the
 // renderer's lock). The log on that drive can't tell the two apart, so this watchdog's report doesn't need it:
-// - A thread on hardware thread 1, which nothing else uses, only sleeps and reads the other threads' counters and
-//   stages (no kernel calls: the memory sampler below makes those). Nothing drawn for WATCHDOG_MS past the boot's
-//   first 600 frames (the game's frames and the replay thread's, which keeps the loading screen moving through every
-//   hold-up), and it writes its report into the console's front buffers with the CPU: on the screen whatever the GPU
-//   and the drive do. Each thread's stage and how long since it changed, the file calls under way and their age, the
-//   renderer's lock and its holder, memory. Redrawn every 2 s.
+// - Two watchdog threads, on hardware threads 1 and 4 at a raised priority, only sleep and read the other threads'
+//   counters and stages (no kernel calls but their sleep). The fifty-eighth run (hw57) froze with no report from
+//   4d4bf9f's one watchdog on hardware thread 1, whose memory sampler there called the kernel's memory count every
+//   200 ms: a sampler stuck spinning in that call would have kept the watchdog from its hardware thread. The sampler
+//   now runs on hardware thread 5, and either watchdog reports. Nothing drawn for WATCHDOG_MS past the boot's first
+//   600 frames (the game's frames and the replay thread's, which keeps the loading screen moving through every
+//   hold-up), and the first to see it writes its report into the console's front buffers with the CPU: on the screen
+//   whatever the GPU and the drive do. Each thread's stage and how long since it changed, the save writer's step, the
+//   file calls and kernel memory calls under way and their age, the renderer's lock and its holder, memory, the
+//   black box. Redrawn every 2 s.
 // - A writer thread, made at the start, writes the report and cuphead360.txt's unwritten lines to default.log
 //   (xsdk_log_write) and closes it; the screen says whether that finished.
 // - The report stays on the screen until the console is turned off (the user's photo of it). Ending the title
 //   (XamLoaderTerminateTitle) and rebooting (HalReturnToFirmware) both did nothing on the user's console when the
 //   fifty-sixth run's test tried them (2026-12-12), so neither is tried: the screen says to hold the power button.
 // What the user sees then names the case: the report on screen means the CPU runs; "written" means default.log was
-// written and closed; no report at all means the console itself stopped.
+// written and closed; no report at all means the console itself stopped (then blackbox.bin holds the last 100 ms).
 // 30 s: the longest picture held still in the logged runs (hw38-hw52) was a scene's activation with nothing drawn,
 // 7.2 s (Chess castle, hw44); the replay thread draws through loads' hold-ups.
 const double WATCHDOG_MS = 30000;
+const unsigned WD_THREADS = 2;
+const unsigned g_wd_hw[WD_THREADS] = { 1, 4 };
+const int WD_PRIORITY = 15;
+volatile int g_wd_fired = 0;             // 1 + the watchdog that fired (the other stops)
+volatile double g_wd_look[WD_THREADS];   // each watchdog's last look (ms)
 // watchdogtest.txt beside the XEX: it fires 30 s after the first 600 frames whatever is drawn, and then the game's
 // frames stop as a freeze's do (Renderer::frame waits for good: in the fifty-sixth run the game's frames kept drawing
 // over the report). The writer deletes the file, so the next start plays normally.
@@ -477,7 +516,8 @@ struct WdSeen {
     unsigned count;
     double since;
 };
-WdSeen g_wd_game, g_wd_replay, g_wd_loader, g_wd_clip, g_wd_log, g_wd_audio;
+enum { WD_GAME, WD_REPLAY, WD_LOADER, WD_CLIP, WD_LOG, WD_AUDIO, WD_SAVE, WD_SEEN };
+WdSeen g_wd_seen[WD_THREADS][WD_SEEN];   // each watchdog's own
 static void wd_note(WdSeen& s, const volatile void* what, unsigned count, double now) {
     if (s.since == 0 || s.what != what || s.count != count) {
         s.what = what;
@@ -485,30 +525,42 @@ static void wd_note(WdSeen& s, const volatile void* what, unsigned count, double
         s.since = now;
     }
 }
-static void wd_sample(double now) {
-    wd_note(g_wd_game, g_stage, g_frames_seen, now);
-    wd_note(g_wd_replay, g_replay_stage, g_screen_frames, now);
-    wd_note(g_wd_loader, NULL, g_texload_done, now);
-    wd_note(g_wd_clip, ch360_clip_reader_stage, 0, now);
-    wd_note(g_wd_log, g_log_stage, g_log_ticks, now);
-    wd_note(g_wd_audio, NULL, g_audio_ticks, now);
+volatile unsigned g_bb_seq = 0;          // the black box's records written (below, "the black box")
+volatile double g_bb_writing = 0;        // a record's write under way since (ms), 0 none
+static void wd_sample(unsigned k, double now) {
+    WdSeen* s = g_wd_seen[k];
+    wd_note(s[WD_GAME], g_stage, g_frames_seen, now);
+    wd_note(s[WD_REPLAY], g_replay_stage, g_screen_frames, now);
+    wd_note(s[WD_LOADER], NULL, g_texload_done, now);
+    wd_note(s[WD_CLIP], ch360_clip_reader_stage, 0, now);
+    wd_note(s[WD_LOG], g_log_stage, g_log_ticks, now);
+    wd_note(s[WD_AUDIO], NULL, g_audio_ticks, now);
+    wd_note(s[WD_SAVE], g_save_stage, g_saves_begun, now);
+    g_wd_look[k] = now;
 }
 
-static void wd_report(double now, double stopped_at, const char* status) {
+static void wd_report(unsigned k, double now, double stopped_at, const char* status) {
+    const WdSeen* s = g_wd_seen[k];
     g_wd_count = 0;
     if (g_wd_test)
         wd_line("CUPHEAD360 WATCHDOG TEST (watchdogtest.txt): this is how a freeze's report looks (the file is deleted).");
     else
         wd_line("CUPHEAD360 WATCHDOG: nothing drawn for %u s. Please take a photo of this screen.",
                 (unsigned)((now - stopped_at) / 1000));
-    wd_line("build %.12s; game frame %u, screen frame %u; clock %u s", CH360_GIT_COMMIT, g_frames_seen, g_screen_frames,
-            (unsigned)(now / 1000));
-    wd_line("game thread: %.80s (%u ms)", (const char*)g_stage, (unsigned)(now - g_wd_game.since));
-    wd_line("replay thread: %.80s (%u ms)", (const char*)g_replay_stage, (unsigned)(now - g_wd_replay.since));
-    wd_line("texture loader: %.79s (%u done; %u ms since one)", g_texload_what, g_texload_done, (unsigned)(now - g_wd_loader.since));
-    wd_line("clip reader: %.60s (%u ms)", (const char*)ch360_clip_reader_stage, (unsigned)(now - g_wd_clip.since));
-    wd_line("log thread: %.60s (tick %u; %u ms)", (const char*)g_log_stage, g_log_ticks, (unsigned)(now - g_wd_log.since));
-    wd_line("audio thread: turn %u (%u ms since one)", g_audio_ticks, (unsigned)(now - g_wd_audio.since));
+    unsigned other = 1 - k;
+    wd_line("build %.12s; game frame %u, screen frame %u; clock %u s; watchdog on hw %u (hw %u's last look %u ms ago)",
+            CH360_GIT_COMMIT, g_frames_seen, g_screen_frames, (unsigned)(now / 1000), g_wd_hw[k], g_wd_hw[other],
+            g_wd_look[other] > 0 ? (unsigned)(now - g_wd_look[other]) : 0);
+    wd_line("game thread: %.80s (%u ms)", (const char*)g_stage, (unsigned)(now - s[WD_GAME].since));
+    wd_line("replay thread: %.80s (%u ms)", (const char*)g_replay_stage, (unsigned)(now - s[WD_REPLAY].since));
+    wd_line("texture loader: %.79s (%u done; %u ms since one)", g_texload_what, g_texload_done,
+            (unsigned)(now - s[WD_LOADER].since));
+    wd_line("clip reader: %.60s (%u ms)", (const char*)ch360_clip_reader_stage, (unsigned)(now - s[WD_CLIP].since));
+    wd_line("log thread: %.60s (tick %u; %u ms)", (const char*)g_log_stage, g_log_ticks, (unsigned)(now - s[WD_LOG].since));
+    wd_line("audio thread: turn %u (%u ms since one)", g_audio_ticks, (unsigned)(now - s[WD_AUDIO].since));
+    double save_since = g_save_since;
+    wd_line("save writer: %.50s (%u ms in it); saves begun %u", (const char*)g_save_stage,
+            save_since > 0 ? (unsigned)(now - save_since) : 0, g_saves_begun);
     bool gpu_free = pthread_mutex_trylock(&g_gpu_lock) == 0;
     if (gpu_free) pthread_mutex_unlock(&g_gpu_lock);
     if (gpu_free)
@@ -526,15 +578,28 @@ static void wd_report(double now, double stopped_at, const char* status) {
                 (unsigned)(now - since));
     }
     if (!busy) wd_line("file calls under way: none");
-    wd_line("memory: %u MB free (last sample), player %u MB, textures %u MB; fault %u", g_last_free_mb, ch360_memory_kb() / 1024,
-            (unsigned)(g_texture_bytes >> 20), g_in_fault);
+    busy = 0;
+    for (unsigned i = 0; i < MM_SLOTS; ++i) {
+        double since = g_mm_since[i];
+        if (since == 0) continue;
+        ++busy;
+        wd_line("kernel memory call under way: hw %u %.40s, for %u ms", i, (const char*)g_mm_kind[i], (unsigned)(now - since));
+    }
+    if (!busy) wd_line("kernel memory calls under way: none");
+    double sampled = g_sampler_at;
+    wd_line("memory: %u MB free (the sampler's last, %u ms ago), player %u MB, textures %u MB; fault %u", g_last_free_mb,
+            sampled > 0 ? (unsigned)(now - sampled) : 0, ch360_memory_kb() / 1024, (unsigned)(g_texture_bytes >> 20), g_in_fault);
+    double bb = g_bb_writing;
+    wd_line("black box: %u records written%s", g_bb_seq, bb > 0 ? "; one being written" : "");
+    if (bb > 0) wd_line("black box: its write under way for %u ms", (unsigned)(now - bb));
     wd_line("last opened: %.70s", g_last_open);
     wd_line("%s", status);
 }
 
 // The writer: made at the start (no thread is made once the title is stuck: that allocates), it waits for the watchdog.
+// On hardware thread 4 with the second watchdog.
 void* wd_writer(void*) {
-    xsdk_thread_move(1);
+    xsdk_thread_move(4);
     while (!g_wd_go) {
         struct timespec ts = { 0, 100000000 };
         nanosleep(&ts, NULL);
@@ -553,10 +618,10 @@ void* wd_writer(void*) {
     return NULL;
 }
 
-void watchdog_fire(double stopped_at) {
+void watchdog_fire(unsigned k, double stopped_at) {
     double fired = now_ms();
     if (g_wd_test) g_wd_hold = 1;   // the game's frames stop here, as a freeze's
-    wd_report(fired, stopped_at, "writing the report to default.log on the USB drive...");
+    wd_report(k, fired, stopped_at, "writing the report to default.log on the USB drive...");
     wd_draw();
     memcpy(g_wd_snap, g_wd_lines, sizeof(g_wd_snap));
     g_wd_snap_count = g_wd_count;
@@ -567,7 +632,7 @@ void watchdog_fire(double stopped_at) {
         struct timespec ts = { 0, 250000000 };
         nanosleep(&ts, NULL);
         double now = now_ms();
-        wd_sample(now);
+        wd_sample(k, now);
         bool written = g_wd_written != 0;
         if (now - drawn >= 2000) {
             char status[WD_COLS + 1];
@@ -576,7 +641,7 @@ void watchdog_fire(double stopped_at) {
             else
                 snprintf(status, sizeof(status), "default.log not written yet (%u s). Take the photo, then hold the power button.",
                          (unsigned)((now - fired) / 1000));
-            wd_report(now, stopped_at, status);
+            wd_report(k, now, stopped_at, status);
             wd_draw();
             drawn = now;
         }
@@ -609,10 +674,11 @@ static void memory_dip(unsigned free_mb) {
 #undef DIP_MB
 }
 
-// The memory sampler (hardware thread 1 with the watchdog): free memory every 200 ms for the heartbeat's least since
-// the last and the watchdog's report, and the dip lines. Its kernel calls are kept off the watchdog's thread.
+// The memory sampler (hardware thread 5, with the log, the save writer and the clip reader): free memory every 200 ms
+// for the heartbeat's least since the last and the watchdog's report, and the dip lines. Its kernel calls are kept off
+// the watchdogs' hardware threads.
 void* memory_sampler(void*) {
-    xsdk_thread_move(1);
+    xsdk_thread_move(5);
     unsigned dip_logged = ~0u;
     for (;;) {
         struct timespec ts = { 0, 200000000 };
@@ -620,6 +686,7 @@ void* memory_sampler(void*) {
         unsigned free_mb, total_mb;
         memory_mb(&free_mb, &total_mb);
         g_last_free_mb = free_mb;
+        g_sampler_at = now_ms();
         if (free_mb < g_low_free_mb) g_low_free_mb = free_mb;
         if (free_mb < DIP_LOG_MB && free_mb + 2 <= dip_logged && g_frames_seen > 0) {
             dip_logged = free_mb;
@@ -631,23 +698,27 @@ void* memory_sampler(void*) {
     return NULL;
 }
 
-void* watchdog(void*) {
-    xsdk_thread_move(1);
+// A watchdog (arg: 0 or 1, on hardware thread 1 or 4); the first to see the screen still for WATCHDOG_MS reports.
+void* watchdog(void* arg) {
+    unsigned k = (unsigned)(uintptr_t)arg;
+    xsdk_thread_move(g_wd_hw[k]);
+    xsdk_thread_set_priority(XSDK_CURRENT_THREAD, WD_PRIORITY, NULL);
     unsigned seen = g_screen_frames;
     double moved = now_ms();
     for (;;) {
         struct timespec ts = { 0, 200000000 };
         nanosleep(&ts, NULL);
+        if (g_wd_fired) return NULL;   // the other one reports
         double now = now_ms();
-        wd_sample(now);
+        wd_sample(k, now);
         // armed once the title's first 600 frames are past (the boot's loads), never at a quit
         if ((g_screen_frames != seen && !g_wd_test) || g_frames_seen < 600 || g_quitting) {
             seen = g_screen_frames;
             moved = now;
             continue;
         }
-        if (now - moved >= WATCHDOG_MS) {
-            watchdog_fire(moved);
+        if (now - moved >= WATCHDOG_MS && __sync_bool_compare_and_swap(&g_wd_fired, 0, (int)k + 1)) {
+            watchdog_fire(k, moved);
             return NULL;
         }
     }
@@ -4238,6 +4309,36 @@ bool g_back_was = false;
 
 }  // namespace
 
+// MmStage (above) for big_alloc.c's kernel calls (C), outside the anonymous namespace for their C names: begin returns what to put back at the end.
+extern "C" double ch360_mm_begin(const char* kind, const char** prev_kind) {
+    unsigned slot = xsdk_thread_hardware_thread();
+    if (slot >= MM_SLOTS) return -1;
+    *prev_kind = (const char*)g_mm_kind[slot];
+    double prev = g_mm_since[slot];
+    g_mm_kind[slot] = kind;
+    g_mm_since[slot] = now_ms();
+    return prev;
+}
+extern "C" void ch360_mm_end(const char* prev_kind, double prev_since) {
+    unsigned slot = xsdk_thread_hardware_thread();
+    if (slot >= MM_SLOTS || prev_since < 0) return;
+    g_mm_kind[slot] = prev_kind;
+    g_mm_since[slot] = prev_since;
+}
+// vulkan4xenon's memory from the GPU's pages (MmAllocatePhysicalMemoryEx, MmFreePhysicalMemory), marked (the link wraps
+// them: CMakeLists.txt).
+extern "C" volatile uint32_t* __real_xsdk_gpu_alloc(uint32_t size_bytes);
+extern "C" volatile uint32_t* __wrap_xsdk_gpu_alloc(uint32_t size_bytes) {
+    MmStage stage("GPU memory: allocating");
+    return __real_xsdk_gpu_alloc(size_bytes);
+}
+extern "C" void __real_xsdk_gpu_free(volatile uint32_t* memory);
+extern "C" void __wrap_xsdk_gpu_free(volatile uint32_t* memory) {
+    MmStage stage("GPU memory: freeing");
+    __real_xsdk_gpu_free(memory);
+}
+
+
 // ------------------------------------------------------------ the platform layer
 
 // The host's tallies since the last call, for the player's per-scene summaries (u32s: counts, ms x 100, fill x 100).
@@ -4609,21 +4710,35 @@ static bool g_save_busy = false, g_save_thread = false;
 static volatile bool g_save_failed = false;   // a write here failed: every save after it is left to the game
 static unsigned g_saves_written = 0;
 
+// The save writer's step, for the watchdog's report and the black box.
+static void save_step(const char* stage) {
+    g_save_stage = stage;
+    g_save_since = now_ms();
+}
+
 static void save_write(const SaveJob& j) {
     double t0 = now_ms();
+    ++g_saves_begun;
+    save_step("opening the file (truncated)");
     int fd = open(j.path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666);
     if (fd < 0) {
+        g_save_since = 0;
+        g_save_stage = "a save's open failed";
         logf("save: cannot open %s to write: saves go through the game's own writes from now", j.path.c_str());
         g_save_failed = true;
         return;
     }
+    save_step("writing");
     size_t done = 0;
     while (done < j.data.size()) {
         ssize_t w = write(fd, &j.data[done], j.data.size() - done);
         if (w <= 0) break;
         done += (size_t)w;
     }
+    save_step("closing the file");
     close(fd);
+    g_save_since = 0;
+    g_save_stage = "idle";
     ++g_saves_written;
     if (done != j.data.size()) {
         logf("save: %s short, %u of %u bytes written: saves go through the game's own writes from now", j.path.c_str(), (unsigned)done,
@@ -4688,6 +4803,147 @@ extern "C" int ch360_plat_file_write(const char* path, const void* data, size_t 
     pthread_cond_signal(&g_save_cond);
     pthread_mutex_unlock(&g_save_lock);
     return 1;
+}
+
+// ------------------------------------------------------------ the black box
+// The island freezes (hw51, hw52, hw54, the fifty-sixth run, hw57) stopped the whole console inside the log's 2 s
+// between syncs, each just after the new map's first save began (default.log has its save folder's line, the log not
+// its "written"), and the fifty-eighth run's watchdog drew nothing. blackbox.bin beside the XEX keeps the last
+// BB_RECORDS records of every thread's place, the save writer's step, the file and kernel memory calls under way, the
+// renderer's lock and memory: one each 100 ms while loading, for 6 s after a load, while a save is written and in a
+// stall (no game frame for 300 ms), none in play. Each record goes through to the drive at once (no cache), into a
+// file made full-size at the start (a write never grows it). tools/blackbox.py prints them in order.
+// noblackbox.txt beside the XEX turns it off.
+const unsigned BB_RECORD = 1024, BB_RECORDS = 256, BB_FILL = 16384;
+bool g_bb_off = false;
+static unsigned char g_bb_buf[BB_FILL] __attribute__((aligned(4096)));
+extern "C" const char* ch360_learn_scene_name(void);
+
+static bool bb_write(HANDLE h, const void* data, uint32_t n, uint64_t at, bool flush) {
+    IO_STATUS_BLOCK io;
+    if (!NT_SUCCESS(NtWriteFile(h, 0, NULL, NULL, &io, data, n, &at))) return false;
+    if (flush) NtFlushBuffersFile(h, &io);
+    return true;
+}
+
+// blackbox.bin made and filled with blank records; mode names how it's written, flush whether each write is flushed.
+static HANDLE bb_open(const char** mode, bool* flush) {
+    static const struct {
+        uint32_t options;
+        bool flush;
+        const char* name;
+    } tries[] = {
+        { 0x00000002u | 0x00000008u, false, "written through, uncached" },   // FILE_WRITE_THROUGH | FILE_NO_INTERMEDIATE_BUFFERING
+        { 0x00000002u, false, "written through" },
+        { 0, true, "flushed after each record" },
+    };
+    static const char path[] = "game:\\blackbox.bin";
+    for (unsigned t = 0; t < sizeof(tries) / sizeof(tries[0]); ++t) {
+        const ANSI_STRING name = { (uint16_t)strlen(path), (uint16_t)(strlen(path) + 1), path };
+        OBJECT_ATTRIBUTES attributes;
+        memset(&attributes, 0, sizeof(attributes));
+        attributes.root_directory = OB_DOS_DEVICES;
+        attributes.name = &name;
+        IO_STATUS_BLOCK io;
+        uint64_t size = (uint64_t)BB_RECORD * BB_RECORDS;
+        HANDLE h = 0;
+        NTSTATUS st = NtCreateFile(&h, GENERIC_WRITE | SYNCHRONIZE, &attributes, &io, &size, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ,
+                                   FILE_OVERWRITE_IF, FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE | tries[t].options);
+        if (!NT_SUCCESS(st)) continue;
+        memset(g_bb_buf, ' ', BB_FILL);
+        for (unsigned r = 0; r < BB_FILL / BB_RECORD; ++r) g_bb_buf[r * BB_RECORD + BB_RECORD - 1] = '\n';
+        bool ok = true;
+        for (unsigned at = 0; ok && at < BB_RECORD * BB_RECORDS; at += BB_FILL) ok = bb_write(h, g_bb_buf, BB_FILL, at, false);
+        if (ok && tries[t].flush) {
+            IO_STATUS_BLOCK fio;
+            NtFlushBuffersFile(h, &fio);
+        }
+        if (ok) {
+            *mode = tries[t].name;
+            *flush = tries[t].flush;
+            return h;
+        }
+        NtClose(h);
+    }
+    return 0;
+}
+
+// One record into g_bb_buf (BB_RECORD bytes, blank-padded, a newline last).
+static void bb_record(unsigned seq, double now, double since_start) {
+    char* b = (char*)g_bb_buf;
+    const size_t cap = BB_RECORD - 1;
+    size_t n = 0;
+#define BB_ADD(...)                                                              \
+    do {                                                                         \
+        if (n < cap) {                                                           \
+            int w = snprintf(b + n, cap - n, __VA_ARGS__);                       \
+            if (w > 0) n = n + (size_t)w < cap ? n + (size_t)w : cap;            \
+        }                                                                        \
+    } while (0)
+    double save_since = g_save_since, sampled = g_sampler_at;
+    BB_ADD("BB %u at %u ms: frame %u, drawn %u, scene %.40s%s; %u MB free (%u ms ago), player %u MB, textures %u MB\n", seq,
+           (unsigned)since_start, g_frames_seen, g_screen_frames, ch360_learn_scene_name(), g_log_loading ? ", loading" : "",
+           g_last_free_mb, sampled > 0 ? (unsigned)(now - sampled) : 0, ch360_memory_kb() / 1024, (unsigned)(g_texture_bytes >> 20));
+    BB_ADD(" game: %.60s | replay: %.40s | loader: %.72s (%u done) | clip reader: %.40s\n", (const char*)g_stage,
+           (const char*)g_replay_stage, g_texload_what, g_texload_done, (const char*)ch360_clip_reader_stage);
+    BB_ADD(" save: %.40s (%u ms; %u begun) | log: %.40s (tick %u) | audio turn %u", (const char*)g_save_stage,
+           save_since > 0 ? (unsigned)(now - save_since) : 0, g_saves_begun, (const char*)g_log_stage, g_log_ticks, g_audio_ticks);
+    bool gpu_free = pthread_mutex_trylock(&g_gpu_lock) == 0;
+    if (gpu_free) pthread_mutex_unlock(&g_gpu_lock);
+    if (gpu_free) BB_ADD(" | renderer lock free\n");
+    else BB_ADD(" | renderer lock: hw %u for %u ms\n", g_gpu_owner, (unsigned)(now - g_gpu_owned_at));
+    for (unsigned i = 0; i < IO_SLOTS; ++i) {
+        double since = g_io_since[i];
+        if (since > 0) BB_ADD(" io hw%u %.20s %u B %u ms;", i, (const char*)g_io_kind[i], g_io_len[i], (unsigned)(now - since));
+    }
+    for (unsigned i = 0; i < MM_SLOTS; ++i) {
+        double since = g_mm_since[i];
+        if (since > 0) BB_ADD(" mm hw%u %.30s %u ms;", i, (const char*)g_mm_kind[i], (unsigned)(now - since));
+    }
+    BB_ADD(" last opened %.70s\n", g_last_open);
+#undef BB_ADD
+    memset(b + n, ' ', BB_RECORD - n);
+    b[BB_RECORD - 1] = '\n';
+}
+
+void* blackbox(void*) {
+    xsdk_thread_move(5);
+    const char* mode = "";
+    bool flush = false;
+    HANDLE h = bb_open(&mode, &flush);
+    if (!h) {
+        logf("black box: blackbox.bin couldn't be made beside the XEX: none this run");
+        return NULL;
+    }
+    logf("black box: blackbox.bin, the last %u records of each thread's place (one per 100 ms in loads, saves and stalls), %s",
+         BB_RECORDS, mode);
+    double start = now_ms(), frame_at = start, active_until = 0;
+    unsigned frames_at = 0;
+    bool was_loading = false, failed = false;
+    for (;;) {
+        struct timespec ts = { 0, 100000000 };
+        nanosleep(&ts, NULL);
+        double now = now_ms();
+        if (g_frames_seen != frames_at) {
+            frames_at = g_frames_seen;
+            frame_at = now;
+        }
+        bool loading = g_log_loading;
+        if (was_loading && !loading) active_until = now + 6000;
+        was_loading = loading;
+        if (g_quitting || !(loading || g_save_since > 0 || now < active_until || now - frame_at > 300)) continue;
+        unsigned seq = g_bb_seq;
+        bb_record(seq, now, now - start);
+        g_bb_writing = now;
+        bool ok = bb_write(h, g_bb_buf, BB_RECORD, (uint64_t)(seq % BB_RECORDS) * BB_RECORD, flush);
+        g_bb_writing = 0;
+        g_bb_seq = seq + 1;
+        if (!ok && !failed) {
+            failed = true;
+            logf("black box: a record's write failed (record %u)", seq);
+        }
+    }
+    return NULL;
 }
 
 // Whether a path is under the port's save folder (game:/save/...).
@@ -4794,14 +5050,21 @@ extern "C" int __wrap_srt_plat_commit(void* base, unsigned long long from, unsig
         }
     }
     if (g_renderer && to > from && reserve_refuses((size_t)(to - from), "the player's growth")) return -1;
-    int r = __real_srt_plat_commit(base, from, to);
+    int r;
+    {
+        MmStage stage("the player's memory: growing");
+        r = __real_srt_plat_commit(base, from, to);
+    }
     if (r != 0 && g_renderer) {
         size_t freed = 0;
         if (gpu_lock_within(1000)) {
             freed = g_renderer->make_room((size_t)(to - from) * 2);
             pthread_mutex_unlock(&g_gpu_lock);
         }
-        if (freed > 0) r = __real_srt_plat_commit(base, from, to);
+        if (freed > 0) {
+            MmStage stage("the player's memory: growing");
+            r = __real_srt_plat_commit(base, from, to);
+        }
     }
     if (r != 0) logf("memory: the player couldn't grow to %u MB", (unsigned)(to >> 20));
     return r;
@@ -4817,7 +5080,11 @@ extern "C" int ch360_plat_texture_tight(void) {
 extern "C" int ch360_plat_memory_decommit(void* p, size_t n) {
     void* q = p;
     uint32_t size = (uint32_t)n;
-    NTSTATUS st = NtFreeVirtualMemory(&q, &size, MEM_DECOMMIT, 0);
+    NTSTATUS st;
+    {
+        MmStage stage("the collector's pages: giving back");
+        st = NtFreeVirtualMemory(&q, &size, MEM_DECOMMIT, 0);
+    }
     if (!NT_SUCCESS(st)) {
         // never seen; if a console refuses, the pages stay the player's from here on (zeroed by the caller)
         logf("memory: the console didn't take %u KB of the player's pages back (status %08x): none given back from now",
@@ -4850,7 +5117,12 @@ extern "C" int ch360_plat_memory_commit(void* p, size_t n) {
             if (freed > 0) continue;
             return -1;
         }
-        if (NT_SUCCESS(NtAllocateVirtualMemory(&q, &size, MEM_COMMIT, PAGE_READWRITE, 0))) {
+        NTSTATUS cst;
+        {
+            MmStage stage("the collector's pages: committing");
+            cst = NtAllocateVirtualMemory(&q, &size, MEM_COMMIT, PAGE_READWRITE, 0);
+        }
+        if (NT_SUCCESS(cst)) {
             ++g_gc_commits;
             return 0;
         }
@@ -4927,6 +5199,11 @@ int main() {
             ch360_gc_memory_off = 1;
             logf("nodecommit.txt: the collector's unused memory stays the player's (as before the forty-second run's build)");
         }
+        if ((q = fopen("game:/noblackbox.txt", "rb")) != NULL) {
+            fclose(q);
+            g_bb_off = true;
+            logf("noblackbox.txt: no blackbox.bin this run");
+        }
         if ((q = fopen("game:/full60.txt", "rb")) != NULL) {
             fclose(q);
             g_tween_off = true;
@@ -4985,11 +5262,21 @@ int main() {
     {
         pthread_t rth;
         pthread_create(&rth, NULL, replay_thread, NULL);
-        pthread_t wth;
-        pthread_create(&wth, NULL, watchdog, NULL);
+        for (unsigned k = 0; k < WD_THREADS; ++k) {
+            pthread_t wth;
+            pthread_create(&wth, NULL, watchdog, (void*)(uintptr_t)k);
+        }
         pthread_t mth, wrth;
         pthread_create(&mth, NULL, memory_sampler, NULL);
         pthread_create(&wrth, NULL, wd_writer, NULL);
+        if (!g_bb_off) {
+            pthread_t bth;
+            pthread_attr_t battr;
+            pthread_attr_init(&battr);
+            pthread_attr_setstacksize(&battr, 64 * 1024);
+            pthread_create(&bth, &battr, blackbox, NULL);
+            pthread_attr_destroy(&battr);
+        }
     }
     if (xsdk_audio_open(0) == 0) {
         g_audio_open = true;
