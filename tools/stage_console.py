@@ -151,6 +151,32 @@ def write_packs(name, entries, workers):
     return files
 
 
+def link_pc_root(names):
+    """Hard links to the packs (names) in the PC test root's GameData (work/t34root/GameData, which the PC sweeps' job
+    roots link to), when there is one and the packs are the default ones. A pack written again is a new file, so a link
+    made before keeps the old one: the PC runs read stale packs, and the copy takes 3.4 GB more on disk."""
+    pc = os.path.join(ROOT, "work", "t34root", "GameData")
+    if not os.path.isdir(pc) or os.path.normcase(PACKS) != os.path.normcase(os.path.join(ROOT, "work", "console", "packs")):
+        return
+    relinked = 0
+    for n in names:
+        src, dst = os.path.join(PACKS, n), os.path.join(pc, n)
+        a = os.stat(src)
+        if os.path.exists(dst):
+            b = os.stat(dst)
+            if (a.st_ino, a.st_dev) == (b.st_ino, b.st_dev):
+                continue
+            os.remove(dst)
+        os.link(src, dst)
+        relinked += 1
+    for f in os.listdir(pc):
+        if f.endswith(".PAK") and f not in names and f != "CODE.PAK":
+            os.remove(os.path.join(pc, f))
+            relinked += 1
+    if relinked:
+        print("PC test root: %d packs linked again (%s)" % (relinked, pc), flush=True)
+
+
 def ogg_info(path):
     """(channels, rate, frames) of an Ogg Vorbis file: its identification header's channels and rate, and the
     granule position of its last page (what stb_vorbis_stream_length_in_samples reads), or None."""
@@ -354,6 +380,8 @@ def main(argv=None):
     packs = write_packs("CTEX", ctex, a.workers) + write_packs("AUDIO", audio, 1)
     plans = {"objects": plan(os.path.join(a.data, "objects"), (".chob", ".bin")),
              "": [(os.path.join(PACKS, f), f) for f in packs + [write_audio_info(audio)]]}
+    if not a.dry_run:
+        link_pc_root(packs + ["AUDIOINFO.BIN"])
     # Each scene's sprite pages in first-draw order (the console's learned read-ahead starts from these; it writes its
     # own beside the XEX): the player's console plays' (console/learned, tools/import_learned.py) where there are any,
     # else the PC's bot plays' (work/console/learned, tools/learned_lists.py).
