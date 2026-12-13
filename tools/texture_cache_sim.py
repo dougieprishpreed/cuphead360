@@ -46,7 +46,8 @@ def pack_sizes():
 
 
 def read_trace(path, lo, hi):
-    """events: ('K', id, key) / ('P', id) / ('A', frame, id, wanted) / ('S', frame, begin) / ('F', frame, loading, ids)"""
+    """events: ('K', id, key) / ('P', id) / ('A', frame, id, wanted) / ('S', frame, begin) / ('F', frame, loading, ids)
+    / ('T', frame, what, attack): the attack read-ahead's notes (console/ch360_imports.c)"""
     ev = []
     with open(path, encoding="utf-8", errors="replace") as f:
         for ln in f:
@@ -70,6 +71,10 @@ def read_trace(path, lo, hi):
                 fr = int(p[1])
                 if lo <= fr <= hi:
                     ev.append(("G", fr, int(p[2])))
+            elif k == "T" and len(p) >= 4:
+                fr = int(p[1])
+                if lo <= fr <= hi:
+                    ev.append(("T", fr, int(p[2]), int(p[3])))
             elif k == "F":
                 fr = int(p[1])
                 if lo <= fr <= hi:

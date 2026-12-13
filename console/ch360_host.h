@@ -158,6 +158,9 @@ void ch360_plat_texture_warm(int id);
 /* The scene's read-ahead age in play (GameData/readahead.txt "age <scene> <frames>"): it makes room from pages not drawn
  * for that many frames (180 otherwise; under the loading screen always 180). 0: the default. */
 void ch360_plat_texture_age(int frames);
+/* A boss fight's attack order (ch360_imports.c, the attack read-ahead): what 1, attack code plays from now; 2, it
+ * comes next (its first pages asked for); 0, no fight. The PC host traces it ("T frame what code"); the console counts. */
+void ch360_plat_attack_note(int what, int code);
 /* Textures being read or waiting to be (the loader's jobs and the read-ahead asked for): the boot's hold. */
 int ch360_plat_textures_pending(void);
 /* A new scene's read-ahead begins (1: what the last frames didn't draw counts as old, room made from it) or ends

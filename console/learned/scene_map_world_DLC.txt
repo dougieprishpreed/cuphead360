@@ -42,7 +42,7 @@
 7 bundles_atlas_world_dlc_CAB-7413df011409de5b90806c6966e30f34_1286869840190655589_c2042
 7 bundles_atlas_world_dlc_CAB-7413df011409de5b90806c6966e30f34_1286869840190655589_c2043
 8 resources.assets_123
-10 resources.assets_65
+9 resources.assets_65
 12 resources.assets_70
 14 resources.assets_40
 16 bundles_atlas_world_dlc_CAB-7413df011409de5b90806c6966e30f34_1286869840190655589_c2032
@@ -63,9 +63,9 @@
 34 resources.assets_41
 36 resources.assets_42
 38 resources.assets_44
-76 sharedassets3.assets_36
-78 bundles_tmpfont_cupheadfelix_regular_merged__sdf_CAB-34b604054f0ef2a2ef59f2d2ea4c6fc9_3409728735049449630
-78 resources.assets_16
+70 sharedassets3.assets_36
+72 bundles_tmpfont_cupheadfelix_regular_merged__sdf_CAB-34b604054f0ef2a2ef59f2d2ea4c6fc9_3409728735049449630
+72 resources.assets_16
 90 bundles_atlas_map_event_CAB-487261cc219ee1ae578fdd2374833fb6_-1397034367570465720_c2004
 91 sharedassets3.assets_55
 112 bundles_atlas_equip_icons_CAB-40981833921505d4655fe0b2e6d9c08d_-6947112252743212410

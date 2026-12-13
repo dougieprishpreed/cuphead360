@@ -41,6 +41,13 @@ drive's time; next use from this play's history went stale):
   p8   p5, and the read-ahead never makes room from the player's art (the player, chalice and weapon atlases)
   p9   p6 with p8's rule (no warm start)
   oracle  eviction by each page's real next use (the trace's future): a bound, not a policy
+  pfN  p5 with a perfect read-ahead of the level's own art (not the player's): every page asked N frames before each
+       run of its drawing that follows 30 frames without it (the trace's future). The bound for any read-ahead that
+       knows what the level draws next (the attack order's, 2026-12-12): not a policy
+  atkN p5 with the attack read-ahead (the trace's T lines; --attacks: the lists another play learned): the next
+       attack's pages of its first N frames asked as it is named, each page of the playing attack asked N frames before
+       its frame in the attack (console/ch360_imports.c attack_tick); btkN: p6's. atwN/btwN: the first version (the
+       playing attack's pages from frame N on all asked as it begins)
 """
 import argparse, collections, os, re, sys
 
@@ -75,6 +82,16 @@ class Page:
 
 class Sim:
     def __init__(self, a, policy, room_mb, pages):
+        # pfN: p5 + the perfect read-ahead, N frames ahead; pgN: p6's
+        self.perfect = int(policy[2:]) if policy[:2] in ('pf', 'pg') else 0
+        if self.perfect:
+            policy = 'p5' if policy.startswith('pf') else 'p6'
+        # atkN: p5 + the attack read-ahead (the trace's T lines, --attacks lists from another play), N frames of the next
+        # attack's pages asked ahead; btkN: p6's
+        self.atk_lead = int(policy[3:]) if policy[:3] in ('atk', 'btk', 'atw', 'btw') else None
+        self.atk_whole = policy[:3] in ('atw', 'btw')
+        if self.atk_lead is not None:
+            policy = 'p5' if policy[0] == 'a' else 'p6'
         self.a, self.policy = a, policy
         self.room = room_mb << 20
         self.pages = pages
@@ -90,7 +107,7 @@ class Sim:
         self.st = collections.Counter()
         self.waits = []
         self.hold = False
-        self.age = 60 if policy == 'p1' else 180
+        self.age = self.hold_age = self.play_age = 60 if policy == 'p1' else 180
 
     # ---------------------------------------------------------------- predictions
     def credit(self, p):
@@ -390,13 +407,57 @@ class Sim:
             if e[0] == 'F' and not e[2]:
                 for i in e[3]:
                     self.future[i].append(e[1])
+        perfect = []   # pfN: (frame to ask at, page)
+        if self.perfect:
+            for i, lst in self.future.items():
+                if i not in self.pages or self.player_art(i):
+                    continue
+                prev = -NEVER
+                for f in lst:
+                    if f - prev > 30:
+                        perfect.append((f - self.perfect, i))
+                    prev = f
+            perfect.sort()
+        pnext = 0
         now = 0.0
         frame_ms = 1000.0 / 60
+        roll, rnext, rbegun = (), 0, 0   # atkN: the playing attack's list, the next of it to ask, its first frame
+        rcode, nxt, nxt_asked, prev_t = None, None, False, None   # the playing attack, the next, asked yet, the last T
+        durs = getattr(self, 'attack_durs', {})
         for e in ev:
             k = e[0]
+            if perfect and k == 'F' and not e[2] and not self.hold:
+                while pnext < len(perfect) and perfect[pnext][0] <= e[1]:
+                    self.ask(perfect[pnext][1], e[1])
+                    pnext += 1
+            if roll and k == 'F':
+                at = e[1] - rbegun
+                while rnext < len(roll) and roll[rnext][0] <= at + self.atk_lead:
+                    if roll[rnext][1] in self.pages:
+                        self.ask(roll[rnext][1], e[1])
+                        self.st['attack asks'] += 1
+                    rnext += 1
+                if at % 20 == 19 and not self.a.no_reask:   # asked, not due yet: asked again (attack_tick)
+                    j = rnext
+                    while j > 0 and roll[j - 1][0] > at:
+                        if roll[j - 1][1] in self.pages:
+                            self.ask(roll[j - 1][1], e[1])
+                        j -= 1
+            if nxt is not None and k == 'F' and not self.a.no_next:
+                # the next attack's first pages: in the playing one's last lead frames (its shortest length learned;
+                # --next-early: as soon as it's named, the first version)
+                at = e[1] - rbegun
+                d = durs.get(rcode)
+                if (self.a.next_early or (d is not None and at + self.atk_lead >= d)) and (not nxt_asked or at % 20 == 19):
+                    nxt_asked = True
+                    for f0, i in getattr(self, 'attack_lists', {}).get(nxt, ()):
+                        if f0 < self.atk_lead and i in self.pages:
+                            self.ask(i, e[1])
+                            self.st['attack asks'] += 1
             if k == 'S':
                 if e[2] == 0:
                     self.hold = True
+                    self.age = self.hold_age
                     for i in first_pages:   # the first seconds' pages under the hold (first/release_for_first)
                         self.ask(i, e[1])
                     if self.policy == 'p7' and not getattr(self, 'warm_list', None):
@@ -446,6 +507,31 @@ class Sim:
                     for i in self.backlog:
                         self.pages[i].pre = False
                     self.backlog.clear()
+            elif k == 'T':
+                # the attack read-ahead (console/ch360_imports.c attack_ask): what 1, the attack's own pages from frame
+                # lead on; 2, the next attack's before it
+                if self.atk_lead is not None:
+                    _, fr, what, code = e
+                    lst = getattr(self, 'attack_lists', {}).get(code, ())
+                    # a "soon" ask (the next state near: what 3; in the first traces a 2 of an opening, and the 2 that
+                    # follows it in the same frame)
+                    soon = what == 3 or (what == 2 and (code < 0 or (prev_t is not None and prev_t[0] == fr
+                                                                     and prev_t[1] == 2 and prev_t[2] < 0)))
+                    prev_t = (fr, what, code)
+                    if what == 1:
+                        rcode, rbegun, nxt, nxt_asked = code, fr, None, False
+                        roll, rnext = (lst, 0) if not self.atk_whole else ((), 0)
+                    elif what == 0:
+                        roll, rcode, nxt = (), None, None
+                    elif what == 2 and not soon and not self.atk_whole:
+                        nxt = code
+                    if (what == 1 and self.atk_whole) or (what == 2 and not soon and self.atk_whole) or (soon and not self.a.no_soon):
+                        for f0, i in lst:
+                            if i in self.pages and ((what != 1 and f0 < self.atk_lead) or (what == 1 and f0 >= self.atk_lead)):
+                                self.ask(i, fr)
+                                self.st['attack asks'] += 1
+                    if not self.hold:
+                        self.feed()
             elif k == 'A':
                 _, fr, i, wanted = e
                 if wanted and i in self.pages:
@@ -464,6 +550,7 @@ class Sim:
                     now = self.drain(now)
                     now = max(now, self.draw(ids, now))
                     self.hold = False
+                    self.age = self.play_age
                     now += frame_ms
                     continue
                 if self.policy == 'p4' and not loading and self.lorder and not self.a.no_play_schedule:
@@ -520,12 +607,73 @@ def learned_for(level, keys, sizes):
 KEYS = {}
 
 
+AGES = {}
+_ra = os.path.join(ROOT, 'console', 'readahead.txt')
+if os.path.exists(_ra):
+    for _ln in open(_ra, encoding='utf-8'):
+        _q = _ln.split('#')[0].split()
+        if len(_q) == 3 and _q[0] == 'age':
+            AGES[_q[1]] = int(_q[2])
+
+
+def scene_of(level):
+    if not hasattr(scene_of, 'map'):
+        scene_of.map = dict(ln.split() for ln in open(os.path.join(ROOT, 'work', 't57', 'level_scenes.txt')) if ln.strip())
+    return scene_of.map.get(level, level)
+
+
+def attack_durations(level, adir):
+    """Each attack's (or opening's) shortest length, in frames: its lists' "=end" lines, else the T lines of the play
+    beside them (<adir>/../drawn_<Level>.txt): a span the next attack (not a state's opening) ended."""
+    path = os.path.join(adir, scene_of(level) + '.txt')
+    out = {}
+    if os.path.exists(path):
+        for ln in open(path, encoding='utf-8'):
+            q = ln.split()
+            if len(q) == 3 and q[2] == '=end':
+                out[int(q[0])] = min(out.get(int(q[0]), 1 << 30), int(q[1]))
+    if out:
+        return out
+    tr = os.path.join(os.path.dirname(os.path.abspath(adir)), 'drawn_%s.txt' % level)
+    if os.path.exists(tr):
+        prev = None
+        for ln in open(tr, encoding='utf-8', errors='replace'):
+            if ln.startswith('T '):
+                q = ln.split()
+                fr, what, code = int(q[1]), int(q[2]), int(q[3])
+                if what == 1:
+                    if prev is not None and code >= 0:
+                        out[prev[1]] = min(out.get(prev[1], 1 << 30), fr - prev[0])
+                    prev = (fr, code)
+                elif what == 0:
+                    prev = None
+    return out
+
+
+def attack_lists(level, adir):
+    """The attack read-ahead's lists for this level's scene (adir/<scene>.txt, "attack frame key" lines: another play's),
+    as {attack: [(frame, page id)]} in frame order; the trace's keys without a smaller copy's suffix."""
+    scenes = dict(ln.split() for ln in open(os.path.join(ROOT, 'work', 't57', 'level_scenes.txt')) if ln.strip())
+    path = os.path.join(adir, scenes.get(level, level) + '.txt')
+    if not os.path.exists(path):
+        return {}
+    byk = {re.sub(r'_s\d+$', '', k): i for i, k in KEYS.get(level, {}).items()}
+    out = collections.defaultdict(list)
+    for ln in open(path, encoding='utf-8'):
+        q = ln.split()
+        if len(q) == 3 and q[2] in byk:
+            out[int(q[0])].append((int(q[1]), byk[q[2]]))
+    for v in out.values():
+        v.sort()
+    return dict(out)
+
+
 def load(level, sizes):
     path = os.path.join(lt.OUT, 'drawn_%s.txt' % level)
     rng = lt.level_range(level)
     keys = {e[1]: e[2] for e in tcs.read_trace(path, -1, -1) if e[0] == 'K'}
     KEYS[level] = keys
-    ev = [e for e in tcs.read_trace(path, rng[0], rng[1]) if e[0] in 'SAF']
+    ev = [e for e in tcs.read_trace(path, rng[0], rng[1]) if e[0] in 'SAFT']
     pages = {}
     for i, k in keys.items():
         r = sizes.get(k)
@@ -563,7 +711,16 @@ def main():
     ap.add_argument('--no-play-schedule', action='store_true', help='p4: the schedule only under the hold')
     ap.add_argument('--reserve', type=int, default=16, help='p5: MB the warm start leaves free')
     ap.add_argument('--hitch-ms', type=float, default=8.0, help='a frame waiting longer is a hitch')
+    ap.add_argument('--attacks', help='atkN/btkN: the attack lists (<dir>/<scene>.txt) learned from another play')
+    ap.add_argument('--traces', help='the traces (drawn_<Level>.txt) from this directory instead of work/leveltex')
+    ap.add_argument('--ages', action='store_true', help="console/readahead.txt's ages in play (180 otherwise)")
+    ap.add_argument('--no-reask', action='store_true', help="atkN: the attack's pages read early aren't asked again")
+    ap.add_argument('--no-next', action='store_true', help="atkN: the next attack's pages aren't asked for before it plays")
+    ap.add_argument('--next-early', action='store_true', help="atkN: the next attack's pages asked as soon as it's named")
+    ap.add_argument('--no-soon', action='store_true', help="atkN: a state's opening isn't asked for as the boss's health nears it")
     a = ap.parse_args()
+    if a.traces:
+        lt.OUT = a.traces
     rows = tcs.pack_sizes()
 
     class Sizes(dict):
@@ -586,6 +743,10 @@ def main():
                 sim.why = collections.Counter(); sim.leads = []; sim.evcat = collections.Counter()
                 sim.miss_atlas = collections.Counter(); sim.keyname = KEYS.get(level, {})
                 sim.learned = learned
+                sim.attack_lists = attack_lists(level, a.attacks) if a.attacks else {}
+                sim.attack_durs = attack_durations(level, a.attacks) if a.attacks else {}
+                if a.ages and scene_of(level) in AGES:   # the console's age in play (readahead.txt)
+                    sim.play_age = AGES[scene_of(level)]
                 sim.run(ev, first)
                 if a.why:
                     print('   missed pages by atlas:', dict(sim.miss_atlas.most_common(8)))

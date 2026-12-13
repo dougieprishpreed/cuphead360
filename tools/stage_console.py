@@ -367,6 +367,14 @@ def main(argv=None):
         plans["learned"] = sorted((p, f) for f, p in lists.items())
         print("learned lists: %d scenes (%d from the console's plays)" % (
             len(lists), sum(1 for p in lists.values() if os.sep + "work" + os.sep not in p)), flush=True)
+    # Each boss's attacks' sprite pages, by the frames since each began (the attack read-ahead: console/ch360_imports.c,
+    # managed AttackAhead.cs): the PC's bot plays' and the console's merged (tools/import_learned.py).
+    adir = os.path.join(ROOT, "console", "attacks")
+    if os.path.isdir(adir):
+        alists = sorted((os.path.join(adir, f), f) for f in os.listdir(adir) if f.endswith(".txt"))
+        if alists:
+            plans["attacks"] = alists
+            print("attack lists: %d scenes" % len(alists), flush=True)
     # Which atlases are shipped smaller and which copies there are to try (console/ch360_imports.c, art_scale).
     text = "# Written by tools/stage_console.py from console/artscale.txt. An artscale.txt next to default.xex chooses copies.\n"
     text += "".join("shipped %s %d\n" % (n, p) for n, p in sorted(shipped.items()))

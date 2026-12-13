@@ -48,6 +48,8 @@ namespace Cuphead360.Player
         static extern void TextureAhead(int id, float u0, float v0, float u1, float v1);
         [DllImport("ch360", EntryPoint = "textures_level"), WasmImportLinkage]
         static extern void TexturesLevel(byte* name, int length);
+        [DllImport("ch360", EntryPoint = "attack"), WasmImportLinkage]
+        static extern void AttackNote(int what, int attack, int lead);
         [DllImport("ch360", EntryPoint = "file_write_later"), WasmImportLinkage]
         static extern int FileWriteLater(byte* path, int pathLength, byte* data, int length);
         [DllImport("ch360", EntryPoint = "texture_guess"), WasmImportLinkage]
@@ -453,6 +455,8 @@ namespace Cuphead360.Player
             // Sprites near the view and the clips those on screen play: their pages read ahead (converted ones only).
             // The player's animator: the characters switched off left out of its read-ahead (PlayerKit.FirstAhead)
             RenderList.FirstAheadOf = PlayerKit.FirstAhead;
+            // A boss fight's attack order: the next attack's pages read while this one plays (AttackAhead)
+            AttackAhead.Host = (what, attack, lead) => AttackNote(what, attack, lead);
             RenderList.ReadAhead = (t, box) =>
             {
                 if (RuntimePixels.Get(t) != null) return;
@@ -499,6 +503,8 @@ namespace Cuphead360.Player
                 if (n % 60 == 30 && !Cuphead360.Engine.SceneLoader.Loading) { RenderList.KeepFontsAhead(); Audio.PreloadFresh(more: true); }
                 // A full super meter: the super's pages asked for again (PlayerKit.Watch)
                 if (n % 15 == 7 && !levelHolding && !Cuphead360.Engine.SceneLoader.Loading) PlayerKit.Watch();
+                // A boss fight's attack order watched: the next attack's pages asked for (AttackAhead)
+                if (n % 4 == 3 && !levelHolding && !Cuphead360.Engine.SceneLoader.Loading) AttackAhead.Watch();
                 long built = System.Diagnostics.Stopwatch.GetTimestamp(), allocBuilt = PlayerLoop.Profile ? GC.GetAllocatedBytesForCurrentThread() : 0;
                 var views = RenderList.Build();
                 long listed = System.Diagnostics.Stopwatch.GetTimestamp(), allocListed = PlayerLoop.Profile ? GC.GetAllocatedBytesForCurrentThread() : 0;

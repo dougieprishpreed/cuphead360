@@ -24,6 +24,9 @@ import sweep_levels as sw  # noqa: E402
 import texture_cache_sim as sim  # noqa: E402
 
 OUT = os.path.join(ROOT, "work", "leveltex")
+SEED = None            # --seed: the player's random seed (360 otherwise): another play of each level
+ATTACK_LEARN = True    # the attack read-ahead learns its lists and asks nothing (CH360_ATTACK_AHEAD=learn): the traces are
+                       # the simulator's, which asks by its own policies; --attack-asks: its asks on (a PC check of them)
 EVERY = ("BlurGamma on RenderCamera", "ChromaticAberrationFilmGrain on RenderCamera")
 
 
@@ -46,7 +49,10 @@ def play(level, root, fight, phase, cover=False, visit=2400, dump=0):
     shutil.copytree(os.path.join(ROOT, "work", "console", "pcroot", "save_pc"), save)
     with open(os.path.join(root, "bot_trace.txt"), "w", encoding="utf-8") as f:
         f.write(text)
-    env = dict(os.environ, CH360_GUEST_ENV=ll.GUEST_ENV, CH360_TRACE_DRAWN=os.path.join(OUT, "drawn_%s.txt" % level))
+    guest = ll.GUEST_ENV + (" CH360_ATTACK_AHEAD=learn" if ATTACK_LEARN else "")
+    env = dict(os.environ, CH360_GUEST_ENV=guest, CH360_TRACE_DRAWN=os.path.join(OUT, "drawn_%s.txt" % level))
+    attacks = os.path.join(root, "attacks")   # this play's own attack lists (console/ch360_imports.c)
+    shutil.rmtree(attacks, ignore_errors=True)
     if cover:
         env["CH360_TRACE_COVER"] = os.path.join(OUT, "cover_%s.bin" % level)
     if dump:
@@ -54,8 +60,14 @@ def play(level, root, fight, phase, cover=False, visit=2400, dump=0):
     t0 = time.time()
     with open(os.path.join(OUT, "trace_%s.log" % level), "w", encoding="utf-8") as f:
         subprocess.run([ll.HOST, "--root", root, "--frames", str(frames), "--", "run", "--console", "1",
-                        "--data", "/GameData", "--save", "/save_trace", "--bot", "/bot_trace.txt"], stdout=f,
+                        "--data", "/GameData", "--save", "/save_trace", "--bot", "/bot_trace.txt"]
+                       + (["--seed", str(SEED)] if SEED is not None else []), stdout=f,
                        stderr=subprocess.STDOUT, cwd=ROOT, env=env, creationflags=0x08000000 if os.name == "nt" else 0)
+    if os.path.isdir(attacks):   # kept beside the traces (tools/readahead_sim.py --attacks: tried on another play's trace)
+        os.makedirs(os.path.join(OUT, "attacks"), exist_ok=True)
+        for n in os.listdir(attacks):
+            shutil.copy(os.path.join(attacks, n), os.path.join(OUT, "attacks", n))
+        shutil.rmtree(attacks, ignore_errors=True)
     return time.time() - t0
 
 
@@ -390,7 +402,14 @@ def main():
     ap.add_argument("--dump", type=int, default=0, help="every this many frames, the draw list (CH360_DUMP_DRAW), for --gpu")
     ap.add_argument("--gpu", action="store_true", help="only the GPU table, from the draw dumps already there")
     ap.add_argument("--phases", action="store_true", help="only the per-phase table, from the traces already there")
+    ap.add_argument("--out", help="the traces (and attacks/, each play's attack lists) here instead of work/leveltex")
+    ap.add_argument("--seed", type=int, help="the player's random seed (360 otherwise)")
+    ap.add_argument("--attack-asks", action="store_true", help="the attack read-ahead's asks on (it only learns otherwise)")
     a = ap.parse_args()
+    global OUT, SEED, ATTACK_LEARN
+    if a.out:
+        OUT = os.path.abspath(a.out)
+    SEED, ATTACK_LEARN = a.seed, not a.attack_asks
     if a.merge_cover:
         merge_cover(os.path.join(ROOT, "work", "console", "cover.bin"))
         return

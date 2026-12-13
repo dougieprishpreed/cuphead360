@@ -61,3 +61,32 @@ warm scene_level_veggies  # Veggies at 170/190/210 MB: 4 -> 3, 4 -> 3, 4 -> 3
 age scene_level_old_man 30  # Glumstone (no warm start): 51 -> 38, 32 -> 23, 18 -> 13
 age scene_level_saltbaker 30  # Saltbaker: 129 -> 95, 88 -> 78, 70 -> 70
 age scene_level_devil 30  # the Devil: 203 -> 166, 111 -> 83, 74 -> 59
+
+# The attack read-ahead's asks (console/ch360_imports.c, AttackAhead.cs): each attack's pages asked for 60 frames before
+# their frame in it, the next attack's first pages in its last 60 frames, from console/attacks' lists. Chosen by
+# tools/readahead_sim.py atk60: every level played twice by the PC's bot (seeds 360 and 361: other attack orders), each
+# play replayed with the other play's lists at 190 and 210 MB (work/t68/atk_eval.py, 2026-12-12); a level is named only
+# if no play at either size had more frames over 8 ms late than without. Numbers: frames over 8 ms late without -> with,
+# play A at 190 and 210 MB, play B at 190 and 210 MB. Left out (worse somewhere): scene_level_devil (33 -> 38 at 190 MB,
+# 25 -> 23 at 210), scene_level_pirate, scene_level_snow_cult, scene_level_mouse, scene_level_flower; and the levels
+# where it changed nothing (the dice palace, the chess bishop, pawn and queen, the platforming levels, the tutorials).
+attack scene_level_airplane  # the Howling Aces: 6 -> 5, 6 -> 5, 8 -> 5, 6 -> 4
+attack scene_level_baroness  # the Baroness: 7 -> 4, 5 -> 3, 9 -> 9, 6 -> 6
+attack scene_level_bee  # Rumor Honeybottoms: 3 -> 3, 3 -> 3, 5 -> 4, 4 -> 4
+attack scene_level_chess_knight  # the Knight: 2 -> 1, 2 -> 1, 2 -> 2, 2 -> 2
+attack scene_level_chess_rook  # the Rook: 3 -> 1, 3 -> 1, 6 -> 4, 6 -> 4
+attack scene_level_clown  # Beppi: 2 -> 1, 2 -> 1, 1 -> 1, 1 -> 1
+attack scene_level_dragon  # Grim Matchstick: 20 -> 18, 17 -> 15, 14 -> 8, 11 -> 4
+attack scene_level_flying_blimp  # Hilda Berg: 1 -> 1, 1 -> 0, 5 -> 4, 5 -> 4
+attack scene_level_flying_cowboy  # Esther Winchester: 9 -> 6, 8 -> 5, 12 -> 7, 11 -> 3
+attack scene_level_flying_genie  # Djimmi: 7 -> 3, 4 -> 0, 2 -> 2, 2 -> 2
+attack scene_level_flying_mermaid  # Cala Maria: 24 -> 9, 17 -> 4, 26 -> 13, 16 -> 4
+attack scene_level_frogs  # Ribby and Croaks: 2 -> 2, 2 -> 2, 4 -> 3, 4 -> 3
+attack scene_level_graveyard  # the Graveyard: 5 -> 5, 0 -> 0, 6 -> 5, 3 -> 2
+attack scene_level_old_man  # Glumstone: 26 -> 13, 17 -> 9, 32 -> 17, 24 -> 15
+attack scene_level_robot  # Dr. Kahl: 2 -> 2, 1 -> 1, 3 -> 1, 1 -> 1
+attack scene_level_rum_runners  # the Moonshine Mob: 12 -> 6, 10 -> 4, 13 -> 8, 10 -> 6
+attack scene_level_sally_stage_play  # Sally Stageplay: 2 -> 0, 1 -> 0, 3 -> 2, 2 -> 2
+attack scene_level_saltbaker  # Saltbaker: 29 -> 15, 25 -> 14, 29 -> 14, 26 -> 10
+attack scene_level_train  # the Phantom Express: 3 -> 3, 2 -> 2, 3 -> 2, 2 -> 1
+attack scene_level_veggies  # the Root Pack: 3 -> 2, 3 -> 2, 3 -> 3, 3 -> 3

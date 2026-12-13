@@ -1202,10 +1202,12 @@ static int learn_by_frame(const void* a, const void* b) {
 }
 
 /* The scene's list written (if this visit taught it anything), then forgotten. */
+static void attack_save(void);
 static void learn_save(void) {
     char path[768];
     FILE* f;
     unsigned i;
+    attack_save();
     if (learn_scene[0] && learn_dirty && learned_n > 0) {
         qsort(learned, learned_n, sizeof(learned[0]), learn_by_frame);
         snprintf(path, sizeof(path), "%s/learned", learn_root);
@@ -1255,11 +1257,12 @@ static void learn_add(unsigned frame, const char* key, int id) {
  * and weapon atlases: whose pages depend on who plays and what they carry) is left to the read-ahead. "age <scene> <n>"
  * lines let the read-ahead make room in that scene's play from pages not drawn for n frames (ch360_plat_texture_age;
  * otherwise 180): the heaviest levels, whose recent pages were all drawn within three seconds. A readahead.txt next to
- * default.xex adds lines ("warm <scene>", "nowarm <scene>", "age <scene> <n>"; age 0: the default).
- * tools/stage_console.py stages console/readahead.txt. */
+ * default.xex adds lines ("warm <scene>", "nowarm <scene>", "age <scene> <n>"; age 0: the default). "attack <scene>"
+ * lines turn the attack read-ahead's asks on in that scene (below; "noattack <scene>" off): the bosses where
+ * tools/readahead_sim.py found it never worse. tools/stage_console.py stages console/readahead.txt. */
 #define WARM_SCENES 128
 static char warm_scenes[WARM_SCENES][64];
-static unsigned char warm_on[WARM_SCENES];
+static unsigned char warm_on[WARM_SCENES], warm_attack[WARM_SCENES];
 static unsigned warm_age[WARM_SCENES];
 static unsigned warm_n, warm_read_done;
 
@@ -1275,15 +1278,18 @@ static void warm_read(const char* path) {
         if (hash != NULL) *hash = 0;
         n = sscanf(line, "%15s %63s %u", word, name, &frames);
         if (n < 2) continue;
-        if (strcmp(word, "warm") != 0 && strcmp(word, "nowarm") != 0 && (strcmp(word, "age") != 0 || n != 3)) continue;
+        if (strcmp(word, "warm") != 0 && strcmp(word, "nowarm") != 0 && strcmp(word, "attack") != 0
+            && strcmp(word, "noattack") != 0 && (strcmp(word, "age") != 0 || n != 3)) continue;
         for (i = 0; i < warm_n && strcmp(warm_scenes[i], name) != 0; i++) {}
         if (i == warm_n) {
             if (warm_n == WARM_SCENES) continue;
             strcpy(warm_scenes[warm_n++], name);
             warm_on[i] = 0;
+            warm_attack[i] = 0;
             warm_age[i] = 0;
         }
         if (strcmp(word, "age") == 0) warm_age[i] = frames;
+        else if (strcmp(word, "attack") == 0 || strcmp(word, "noattack") == 0) warm_attack[i] = strcmp(word, "attack") == 0;
         else warm_on[i] = strcmp(word, "warm") == 0;
     }
     fclose(f);
@@ -1315,9 +1321,324 @@ static unsigned scene_age(const char* scene) {
     return i >= 0 ? warm_age[i] : 0;
 }
 
+static int attack_scene(const char* scene) {
+    int i = warm_find(scene);
+    return i >= 0 && warm_attack[i];
+}
+
 static int learn_player_art(const char* key) {
     return strstr(key, "bundles_atlas_player") != NULL || strstr(key, "bundles_atlas_chalice") != NULL
         || strstr(key, "bundles_atlas_weapon") != NULL;
+}
+
+/* ---- the attack read-ahead ----
+ * A boss's attacks come in an order the game fixes as its level starts (AbstractLevelState: each state's attack list,
+ * picked from its lists, and the place in it, both at random once; NextPattern takes the next as an attack begins).
+ * The player watches it (AttackAhead.cs) and says which attack plays from now and which comes next (the "attack"
+ * import). Each attack's pages are learned as the learned lists are, by the frames since it began
+ * (<root>/attacks/<scene>.txt, "<attack> <frame> <key>" lines, written as the scene ends and merged with what was
+ * there; at first GameData/attacks/, from the PC's bot plays), and so is each one's shortest length ("<attack> <frames>
+ * =end": a span the next attack ended, not a phase's change). Once an attack plays, each of its pages is asked for
+ * lead frames before its frame in it, and those read early asked again every 20 frames (kept as if drawn lately: the
+ * read-ahead's age is 30 frames in the heaviest levels); in its last lead frames (by its shortest length) the next
+ * attack's pages of its first lead frames are asked for the same way (attack_tick). Asked as soon as it was named, the
+ * next attack's pages were kept through the whole of a long attack (the Devil's giant head: 1300 frames), and the
+ * Devil's simulated waits at 190 MB went from 33 to 61. An attack: its pattern's value (the same art in every state); a
+ * state's opening, its frames before its first attack (a phase's change, the level's start; a state without an attack
+ * list plays as its opening throughout): -1 - its name's value. A state the boss's health nears gets its opening's and
+ * first attack's first pages asked for at once (what 3). The player's own art is left out (it depends on who plays and
+ * what they carry). Asks only in the scenes readahead.txt names ("attack <scene>"); the lists are learned in every one.
+ * tools/readahead_sim.py atkN (each boss played twice by the PC's bot with other attack orders, each replayed with the
+ * other play's lists, 2026-12-12): frames over 8 ms late at 210 MB 228 -> 168 and 232 -> 169 over every level. */
+#define ATTACK_PAGES 8192
+#define ATTACK_HASH 16384   /* a power of two, twice ATTACK_PAGES */
+typedef struct attack_page {
+    int attack;
+    unsigned frame;
+    char* key;
+    int id;
+} attack_page;
+static attack_page attack_pages[ATTACK_PAGES];
+static unsigned attack_n, attack_dirty, attack_new, attack_asked, attack_seen_n, attack_spans;
+static int attack_hash[ATTACK_HASH];          /* (attack, id) -> page index + 1 */
+static int attack_now;                        /* the attack playing */
+static int attack_fight;                      /* the player watches a fight */
+static unsigned attack_begun;                 /* learn_frame at its start */
+static unsigned char* attack_seen;            /* platform id -> drawn in this attack */
+static unsigned attack_seen_cap;
+static unsigned char* attack_player;          /* platform id -> 1 the player's art, 2 not, 0 not looked yet */
+static unsigned attack_player_cap;
+static int attack_lead;                       /* frames ahead the playing attack's pages are asked (0: learned only) */
+static int attack_on;                         /* the scene's asks on (readahead.txt's "attack <scene>") */
+static int attack_next, attack_next_on;       /* the attack named the next (AttackAhead.cs), named */
+static int attack_next_asked;                 /* its first pages asked for */
+#define ATTACK_DURS 512
+static int attack_dur_code[ATTACK_DURS];      /* each attack's shortest length learned (frames) */
+static unsigned attack_dur_frames[ATTACK_DURS];
+static unsigned attack_dur_n, attack_dur_new;
+static unsigned attack_start, attack_cur, attack_end;  /* its lines [start, end); those from cur still to ask */
+static unsigned attack_sorted;                /* the lists' lines read (in attack and frame order; learned ones follow) */
+
+static unsigned attack_slot(int attack, int id) {
+    return ((unsigned)attack * 2654435761u ^ (unsigned)id * 40503u) & (ATTACK_HASH - 1);
+}
+
+static int attack_find(int attack, int id) {
+    unsigned h;
+    int t;
+    for (h = attack_slot(attack, id); (t = attack_hash[h]) != 0; h = (h + 1) & (ATTACK_HASH - 1))
+        if (attack_pages[t - 1].attack == attack && attack_pages[t - 1].id == id) return t - 1;
+    return -1;
+}
+
+static void attack_index(unsigned k) {
+    unsigned h;
+    if (attack_pages[k].id < 0) return;
+    for (h = attack_slot(attack_pages[k].attack, attack_pages[k].id); attack_hash[h] != 0; h = (h + 1) & (ATTACK_HASH - 1)) {}
+    attack_hash[h] = (int)k + 1;
+}
+
+static void attack_add(int attack, unsigned frame, const char* key, int id) {
+    size_t n;
+    if (attack_n >= ATTACK_PAGES) return;
+    n = learn_key_len(key);
+    attack_pages[attack_n].key = (char*)malloc(n + 1);
+    if (attack_pages[attack_n].key == NULL) return;
+    memcpy(attack_pages[attack_n].key, key, n);
+    attack_pages[attack_n].key[n] = 0;
+    attack_pages[attack_n].attack = attack;
+    attack_pages[attack_n].frame = frame;
+    attack_pages[attack_n].id = id;
+    attack_index(attack_n);
+    attack_n++;
+}
+
+static int attack_by_order(const void* a, const void* b) {
+    const attack_page* x = (const attack_page*)a;
+    const attack_page* y = (const attack_page*)b;
+    int c;
+    if (x->attack != y->attack) return x->attack < y->attack ? -1 : 1;
+    if (x->frame != y->frame) return x->frame < y->frame ? -1 : 1;
+    c = strcmp(x->key, y->key);
+    return c;
+}
+
+/* An attack's shortest length learned (-1: none yet); learning one (a span the next attack ended). */
+static int attack_dur_of(int attack) {
+    unsigned i;
+    for (i = 0; i < attack_dur_n; i++)
+        if (attack_dur_code[i] == attack) return (int)attack_dur_frames[i];
+    return -1;
+}
+
+static void attack_dur_learn(int attack, unsigned frames) {
+    unsigned i;
+    for (i = 0; i < attack_dur_n && attack_dur_code[i] != attack; i++) {}
+    if (i == attack_dur_n) {
+        if (attack_dur_n == ATTACK_DURS) return;
+        attack_dur_code[attack_dur_n] = attack;
+        attack_dur_frames[attack_dur_n++] = frames;
+        attack_dur_new++;
+        attack_dirty = 1;
+    } else if (frames < attack_dur_frames[i]) {
+        attack_dur_frames[i] = frames;
+        attack_dirty = 1;
+    }
+}
+
+/* The scene's attack lists written (if this visit taught them anything), then forgotten; its summary logged. */
+static void attack_save(void) {
+    char path[768];
+    unsigned i;
+    if (learn_scene[0] && attack_dirty && attack_n > 0) {
+        FILE* f;
+        qsort(attack_pages, attack_n, sizeof(attack_pages[0]), attack_by_order);
+        snprintf(path, sizeof(path), "%s/attacks", learn_root);
+        learn_mkdir(path);
+        snprintf(path, sizeof(path), "%s/attacks/%s.txt", learn_root, learn_scene);
+        f = fopen(path, "wb");
+        if (f != NULL) {
+            for (i = 0; i < attack_n; i++) fprintf(f, "%d %u %s\n", attack_pages[i].attack, attack_pages[i].frame, attack_pages[i].key);
+            for (i = 0; i < attack_dur_n; i++) fprintf(f, "%d %u =end\n", attack_dur_code[i], attack_dur_frames[i]);
+            fclose(f);
+        }
+    }
+    if (learn_scene[0] && attack_spans > 0) {
+        char line[256];
+        snprintf(line, sizeof(line), "HOST attacks %s: %u attacks and openings watched, %u pages of them asked ahead%s, %u pages "
+                 "learned new (%u in the lists), %u lengths new (%u)\n", learn_scene, attack_spans, attack_asked,
+                 attack_on ? "" : " (asks off here)", attack_new, attack_n, attack_dur_new, attack_dur_n);
+        ch360_plat_log(line, strlen(line));
+    }
+    for (i = 0; i < attack_n; i++) free(attack_pages[i].key);
+    attack_n = attack_dirty = attack_new = attack_asked = attack_spans = 0;
+    attack_start = attack_cur = attack_end = attack_sorted = 0;
+    attack_lead = attack_on = attack_next_on = attack_next_asked = 0;
+    attack_dur_n = attack_dur_new = 0;
+    memset(attack_hash, 0, sizeof(attack_hash));
+    if (attack_seen != NULL) memset(attack_seen, 0, attack_seen_cap);
+    attack_seen_n = 0;
+    attack_fight = 0;
+}
+
+/* A scene begins: its attack lists read (<root>/attacks, else GameData/attacks), in attack and frame order. */
+static void attack_load(const char* scene) {
+    char path[768], line[512];
+    FILE* f;
+    attack_on = attack_scene(scene);
+    snprintf(path, sizeof(path), "%s/attacks/%s.txt", learn_root, scene);
+    f = fopen(path, "rb");
+    if (f == NULL) {
+        snprintf(path, sizeof(path), "%s/GameData/attacks/%s.txt", learn_root, scene);
+        f = fopen(path, "rb");
+    }
+    if (f == NULL) return;
+    while (fgets(line, sizeof(line), f) != NULL) {
+        char* a = line;
+        char* b;
+        char* key;
+        long attack;
+        unsigned long frame;
+        size_t n;
+        attack = strtol(a, &b, 10);
+        if (b == a || *b != ' ') continue;
+        frame = strtoul(b + 1, &key, 10);
+        if (key == b + 1 || *key != ' ') continue;
+        key++;
+        n = strlen(key);
+        while (n > 0 && (key[n - 1] == '\n' || key[n - 1] == '\r')) key[--n] = 0;
+        if (n == 0) continue;
+        if (strcmp(key, "=end") == 0) {
+            attack_dur_learn((int)attack, (unsigned)frame);
+            continue;
+        }
+        attack_add((int)attack, (unsigned)frame, key, learn_id_of(key));
+    }
+    fclose(f);
+    qsort(attack_pages, attack_n, sizeof(attack_pages[0]), attack_by_order);
+    memset(attack_hash, 0, sizeof(attack_hash));
+    {
+        unsigned k;
+        for (k = 0; k < attack_n; k++) attack_index(k);
+    }
+    attack_sorted = attack_n;
+    attack_dur_new = 0;
+    attack_dirty = 0;
+}
+
+/* The pages of an attack first drawn before frame lead in it asked for (the attack named the next). */
+static void attack_ask(int attack, int lead) {
+    unsigned k;
+    for (k = 0; k < attack_n; k++) {
+        const attack_page* p = &attack_pages[k];
+        if (p->attack != attack || p->id < 0 || p->frame >= (unsigned)lead) continue;
+        ch360_plat_texture_prefetch(p->id, 1);
+        attack_asked++;
+    }
+}
+
+/* Each game frame (learn_drawn): the playing attack's pages due within lead frames asked for; every 20 frames those
+ * asked and not due yet asked again (kept as if drawn lately: a page read lead frames early isn't let go before its
+ * frame where the read-ahead's age is shorter than the lead, readahead.txt's 30 frames). */
+static void attack_tick(void) {
+    unsigned at, due, j;
+    if (!attack_fight || attack_lead <= 0) return;
+    at = learn_frame - attack_begun;
+    due = at + (unsigned)attack_lead;
+    while (attack_cur < attack_end && attack_pages[attack_cur].frame <= due) {
+        if (attack_pages[attack_cur].id >= 0) {
+            ch360_plat_texture_prefetch(attack_pages[attack_cur].id, 1);
+            attack_asked++;
+        }
+        attack_cur++;
+    }
+    if (at % 20 == 19)
+        for (j = attack_cur; j > attack_start && attack_pages[j - 1].frame > at; j--)
+            if (attack_pages[j - 1].id >= 0) ch360_plat_texture_prefetch(attack_pages[j - 1].id, 1);
+    if (attack_next_on) {   /* the next attack's first pages, in this one's last lead frames (its shortest length) */
+        int d = attack_dur_of(attack_now);
+        if (d >= 0 && due >= (unsigned)d && (!attack_next_asked || at % 20 == 19)) {
+            attack_next_asked = 1;
+            attack_ask(attack_next, attack_lead);
+        }
+    }
+}
+
+static int attack_player_art(int id) {
+    if (!learn_grow((void**)&attack_player, &attack_player_cap, (unsigned)id + 1, 1)) return 1;
+    if (attack_player[id] == 0) attack_player[id] = learn_player_art(plat_names[id]) ? 1 : 2;
+    return attack_player[id] == 1;
+}
+
+/* A game frame's texture drawn (learn_drawn): learned for the attack playing, at its first drawing in it. */
+static void attack_drawn(int id) {
+    int k;
+    if (!attack_fight || attack_player_art(id)) return;
+    if (!learn_grow((void**)&attack_seen, &attack_seen_cap, (unsigned)id + 1, 1)) return;
+    if (attack_seen[id]) return;
+    attack_seen[id] = 1;
+    attack_seen_n++;
+    k = attack_find(attack_now, id);
+    if (k < 0) {   /* a line whose page wasn't named to the host when the list was read: that line, not a new one */
+        unsigned j;
+        size_t len = learn_key_len(plat_names[id]);
+        for (j = 0; j < attack_n; j++)
+            if (attack_pages[j].attack == attack_now && attack_pages[j].id < 0 && strncmp(attack_pages[j].key, plat_names[id], len) == 0
+                && attack_pages[j].key[len] == 0) {
+                attack_pages[j].id = id;
+                attack_index(j);
+                k = (int)j;
+                break;
+            }
+    }
+    if (k >= 0) {
+        if (attack_pages[k].frame > learn_frame - attack_begun) {
+            attack_pages[k].frame = learn_frame - attack_begun;
+            attack_dirty = 1;
+        }
+        return;
+    }
+    attack_add(attack_now, learn_frame - attack_begun, plat_names[id], id);
+    attack_new++;
+    attack_dirty = 1;
+}
+
+/* The player's watch of the fight (AttackAhead.cs): what 1, attack plays from now (its pages asked for lead frames
+ * ahead as it plays, the next one's first pages near its end: attack_tick); 2, attack comes next; 3, attack may come
+ * soon (the next state near: its first pages asked for now); 0, no fight. lead 0, or a scene readahead.txt doesn't
+ * name: learned only (the PC's traces: tools/readahead_sim.py asks from another play's lists). */
+void i5_ch3606_attack(wasmModuleInstance* inst, U32 what, U32 attack, U32 lead) {
+    (void)inst;
+    if (!learn_scene[0]) return;
+    ch360_plat_attack_note((int)what, (int)attack);
+    if (!attack_on) lead = 0;
+    if (what == 1) {
+        if (attack_fight && (int)attack >= 0)   /* the span before ended by the next attack: its length */
+            attack_dur_learn(attack_now, learn_frame - attack_begun);
+        attack_fight = 1;
+        attack_now = (int)attack;
+        attack_begun = learn_frame;
+        attack_spans++;
+        if (attack_seen != NULL && attack_seen_n) memset(attack_seen, 0, attack_seen_cap);
+        attack_seen_n = 0;
+        attack_lead = (int)lead;
+        attack_start = attack_cur = attack_end = 0;
+        if (attack_lead > 0) {   /* its lines read from the lists (sorted: one run) */
+            while (attack_start < attack_sorted && attack_pages[attack_start].attack != attack_now) attack_start++;
+            for (attack_end = attack_start; attack_end < attack_sorted && attack_pages[attack_end].attack == attack_now; attack_end++) {}
+            attack_cur = attack_start;
+        }
+        attack_next_on = attack_next_asked = 0;
+    } else if (what == 2) {
+        if (!attack_next_on || attack_next != (int)attack) attack_next_asked = 0;
+        attack_next = (int)attack;
+        attack_next_on = 1;
+    } else if (what == 3) {
+        if ((int)lead > 0) attack_ask((int)attack, (int)lead);
+    } else {
+        attack_next_on = 0;
+        attack_fight = 0;
+    }
 }
 
 /* A scene begins (SceneLoad's activation): the last one's list saved, this one's read. */
@@ -1334,6 +1655,7 @@ static void learn_begin(const char* scene) {
     ch360_plat_texture_warm(-1);
     ch360_plat_texture_age((int)scene_age(scene));   /* its read-ahead's age in play (readahead.txt; 0: the default) */
     strcpy(learn_scene, scene);
+    attack_load(scene);
     if (ch360_memmap_on) {
         char mm[512];
         size_t at;
@@ -1382,6 +1704,7 @@ static void learn_drawn(void) {
     for (i = 0; i < draw_item_count; i++) {
         int id = draw_items[i].texture, n;
         if (id < 0 || (unsigned)id >= plat_names_cap || plat_names[id] == NULL) continue;
+        attack_drawn(id);
         if (!learn_grow((void**)&plat_seen, &plat_seen_cap, (unsigned)id + 1, 1)) continue;
         n = (unsigned)id < plat_learned_cap ? plat_learned[id] - 1 : -1;
         if (!plat_seen[id]) {
@@ -1412,6 +1735,7 @@ static void learn_drawn(void) {
         }
         if (n >= 0 && (unsigned)n < learned_loaded && n > learn_far) learn_far = n;
     }
+    attack_tick();
     ahead = ch360_plat_texture_tight() ? LEARN_AHEAD : LEARN_AHEAD_ROOM;
     for (k = (unsigned)(learn_far + 1); k < learned_loaded && k <= (unsigned)learn_far + ahead; k++)
         if (learned[k].id >= 0) {

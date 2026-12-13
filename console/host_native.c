@@ -292,6 +292,12 @@ void ch360_plat_texture_prefetch(int id, int wanted) {
     if (drawn_trace) fprintf(drawn_trace, "A %ld %d %d\n", frame_no, id, wanted);
 }
 
+/* A boss's attack order (ch360_imports.c, the attack read-ahead): traced ("T frame what code"), for
+ * tools/readahead_sim.py's attack policy. */
+void ch360_plat_attack_note(int what, int code) {
+    if (drawn_trace) fprintf(drawn_trace, "T %ld %d %d\n", frame_no, what, code);
+}
+
 /* A level's page kept as stored bytes on the console (its fill under the hourglass): traced ("G frame id"). */
 /* The collector's pages: decommitted and committed in the linear memory's reservation (VirtualAlloc'd by
  * srt_plat_win32.c), so a touch of a page given back faults here as it would freeze the console. */

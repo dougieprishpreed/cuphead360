@@ -127,8 +127,10 @@ const size_t LOG_QUEUE_MAX = 4u << 20;
 // saves) keeps its own log beside the play build's, written as each line comes.
 #ifdef CH360_TEST64
 #define CH360_LOG_PATH "game:/" CH360_TEST_NAME ".txt"
+#define CH360_PREV_LOG_PATH "game:/" CH360_TEST_NAME "_prev.txt"
 #else
 #define CH360_LOG_PATH "game:/cuphead360.txt"
+#define CH360_PREV_LOG_PATH "game:/cuphead360_prev.txt"
 #endif
 
 void flush_log(bool sync = false) {
@@ -4758,6 +4760,13 @@ extern "C" void ch360_plat_texture_age(int frames) {
 extern "C" void ch360_plat_texture_warm(int id) {
     ask(id, 4, NULL);
 }
+
+// The attack read-ahead's notes (ch360_imports.c): the PC host traces them; here nothing (its count is in the scene's
+// "HOST attacks" line).
+extern "C" void ch360_plat_attack_note(int what, int code) {
+    (void)what;
+    (void)code;
+}
 extern "C" void ch360_plat_textures_scene(int begin) {
     GpuLock lock;
     if (g_renderer) g_renderer->scene_read_ahead(begin != 0);
@@ -5338,6 +5347,10 @@ extern "C" int ch360_plat_memory_commit(void* p, size_t n) {
 
 
 int main() {
+    // The boot before's log and black box kept (_prev): the fifty-ninth run's second boot wrote over the first's, its
+    // fault test's line with them. default.log is open (xsdk's) before this runs: its lines are the last boot's only.
+    rename(CH360_LOG_PATH, CH360_PREV_LOG_PATH);
+    rename("game:/blackbox.bin", "game:/blackbox_prev.bin");
     FILE* fresh = fopen(CH360_LOG_PATH, "wb");
     if (fresh) fclose(fresh);
     logf("Cuphead360 (xSDK) %s", CH360_GIT_COMMIT);
