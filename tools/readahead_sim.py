@@ -718,10 +718,12 @@ def main():
     ap.add_argument('--no-next', action='store_true', help="atkN: the next attack's pages aren't asked for before it plays")
     ap.add_argument('--next-early', action='store_true', help="atkN: the next attack's pages asked as soon as it's named")
     ap.add_argument('--no-soon', action='store_true', help="atkN: a state's opening isn't asked for as the boss's health nears it")
+    ap.add_argument('--scale', default='', help='NAME=PCT,...: the pages of atlas_NAME_ as if copies at PCT%% (the area, stored and decoded)')
     a = ap.parse_args()
     if a.traces:
         lt.OUT = a.traces
     rows = tcs.pack_sizes()
+    scales = [(x.split('=')[0], (int(x.split('=')[1]) / 100.0) ** 2) for x in a.scale.split(',') if '=' in x]
 
     class Sizes(dict):
         def get(self, k, d=None):
@@ -729,6 +731,9 @@ def main():
                 return self[k]
             r = rows.get(tcs.fnv64(k))
             v = (r[0], max(r[1] - 28, 1)) if r else None
+            for name, f in scales:
+                if v and 'atlas_%s_' % name in k and not re.search(r'_s\d+$', k):
+                    v = (max(int(v[0] * f), 1), max(int(v[1] * f), 1))
             self[k] = v
             return v
     sizes = Sizes()

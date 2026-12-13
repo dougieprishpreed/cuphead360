@@ -202,6 +202,19 @@ void trace_line(unsigned ms) {
          (unsigned)(g_texture_bytes >> 20), g_last_open);
 }
 
+// A thread with a stack of its own size. Without one a thread gets the XEX's default, 1 MB, and a stack is the title's
+// pages whole from the start: eight small threads held 8 MB of stacks. Theirs is bounded native code (a log line's
+// vsnprintf, the kernel's file calls; the loader's decode works in the heap), a few KB deep.
+static bool start_thread(void* (*fn)(void*), void* arg, unsigned stack_kb) {
+    pthread_t th;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, (size_t)stack_kb * 1024);
+    bool ok = pthread_create(&th, &attr, fn, arg) == 0;
+    pthread_attr_destroy(&attr);
+    return ok;
+}
+
 void* log_writer(void*) {
     xsdk_thread_move(5);
     double start = now_ms(), frame_at = start, synced_at = start;
@@ -2686,8 +2699,7 @@ void Renderer::start_loader() {
     g_load_reader = ch360_pack_reader_new();
     if (!g_load_reader) return;
     ch360_pack_clock = now_ms;   // the loader's drive and decode times, per scene (HOST texture waits)
-    pthread_t th;
-    g_loader = pthread_create(&th, NULL, texture_loader, NULL) == 0;
+    g_loader = start_thread(texture_loader, NULL, 512);
     logf("textures: %s", g_loader ? "read and decoded on hardware thread 2" : "loader thread failed: loaded on the game thread");
 }
 
@@ -4937,10 +4949,7 @@ extern "C" int ch360_plat_file_write(const char* path, const void* data, size_t 
     j->path = path;
     j->data.assign((const unsigned char*)data, (const unsigned char*)data + n);
     pthread_mutex_lock(&g_save_lock);
-    if (!g_save_thread) {
-        pthread_t th;
-        g_save_thread = pthread_create(&th, NULL, save_writer, NULL) == 0;
-    }
+    if (!g_save_thread) g_save_thread = start_thread(save_writer, NULL, 128);
     if (!g_save_thread) {   // no thread: written here, as it always was
         pthread_mutex_unlock(&g_save_lock);
         save_write(*j);
@@ -5473,8 +5482,7 @@ int main() {
         logf("packs: textures %s; sprite pages for %u atlas pages (%u sprites, %u pages)",
              ch360_ctex_pack >= 0 ? "CTEX*.PAK" : "none (loose files)", pages, boxes, targets);
     }
-    pthread_t th;
-    if (pthread_create(&th, NULL, log_writer, NULL) == 0) g_log_thread = true;
+    if (start_thread(log_writer, NULL, 128)) g_log_thread = true;
     static Renderer renderer;
     g_renderer = &renderer;
     if (!renderer.init()) {
@@ -5484,12 +5492,8 @@ int main() {
     }
     renderer.start_loader();
     {
-        pthread_t rth;
-        pthread_create(&rth, NULL, replay_thread, NULL);
-        for (unsigned k = 0; k < WD_THREADS; ++k) {
-            pthread_t wth;
-            pthread_create(&wth, NULL, watchdog, (void*)(uintptr_t)k);
-        }
+        start_thread(replay_thread, NULL, 128);
+        for (unsigned k = 0; k < WD_THREADS; ++k) start_thread(watchdog, (void*)(uintptr_t)k, 256);
         for (unsigned k = 0; k < 6; ++k) {   // the screen's bottom strip: one square per hardware thread
             pthread_t sth;
             pthread_attr_t sattr;
@@ -5498,9 +5502,8 @@ int main() {
             pthread_create(&sth, &sattr, strip_square, (void*)(uintptr_t)k);
             pthread_attr_destroy(&sattr);
         }
-        pthread_t mth, wrth;
-        pthread_create(&mth, NULL, memory_sampler, NULL);
-        pthread_create(&wrth, NULL, wd_writer, NULL);
+        start_thread(memory_sampler, NULL, 128);
+        start_thread(wd_writer, NULL, 128);
         if (!g_bb_off) {
             pthread_t bth;
             pthread_attr_t battr;
@@ -5532,7 +5535,10 @@ int main() {
         return 0;
     }
 #endif
-    int code = ch360_start(16, 0);
+    // The game thread's stack: 4 MB (16 until the sixty-first run's build; a stack is the title's pages whole). Its
+    // deepest use, painted and checked at each scene's start (ch360_imports.c, the STACK line), stayed under 96 KB in a
+    // whole PC play of Mortimer Freeze; the console's first STACK lines check it on this CPU.
+    int code = ch360_start(4, 0);
     g_quitting = true;
     save_drain();
     memory_mb(&f, &t);

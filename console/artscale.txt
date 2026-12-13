@@ -58,6 +58,12 @@ rumrunners_phase3 70
 # Mortimer Freeze, first two phases: 118-132 / 125-150 (its background ~95 MB).
 snowcult_background 75
 snowcult_phase2 75
+# His third phase (Jack Frost, from the climb onto the ice): 98-101 / 121-125 at full size, 65-76 of it his own atlas.
+# The sixty-first run: 11 s of waits for pages there (snowcult_phase3 6.8 s, the background read again 3.3 s), the
+# rest of the fight smooth. The PC bot had never climbed (the phase starts once a player stands on the ice), so the
+# phase was never traced or scaled. The simulation (work/t69: two plays, the console's room less the super's held pages
+# ~150-170 MB): 92-110 frames over 8 ms late -> 13-14 at 75% (12-13 at 65%).
+snowcult_phase3 75
 # Esther Winchester, first two phases: 91-102 / 121-125 (cowgirl_phase1 covers its cactus too).
 cowgirl_phase1 75
 cowgirl_phase2 75

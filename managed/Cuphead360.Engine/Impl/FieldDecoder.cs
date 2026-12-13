@@ -100,7 +100,7 @@ namespace Cuphead360.Engine
                     {
                         int n = b.I32();
                         b.Need(n);
-                        var s = System.Text.Encoding.UTF8.GetString(b.D, b.P, n);
+                        var s = SharedText.Get(b.D, b.P, n);
                         b.P += n; b.Align();
                         return s;
                     }

@@ -538,7 +538,7 @@ namespace Cuphead360.Engine
             public string Str()
             {
                 int k = (int)U32();
-                if (k <= n - i) { var s = Encoding.UTF8.GetString(b, i, k); i += k; return s; }
+                if (k <= n - i) { var s = SharedText.Get(b, i, k); i += k; return s; }
                 var t = new byte[k];
                 for (int j = 0; j < k; j++) t[j] = Byte();
                 return Encoding.UTF8.GetString(t);
@@ -635,7 +635,7 @@ namespace Cuphead360.Engine
             public uint U32() { uint v = BitConverter.ToUInt32(d, p); p += 4; if (!BitConverter.IsLittleEndian) v = System.Buffers.Binary.BinaryPrimitives.ReverseEndianness(v); return v; }
             public int I32() => (int)U32();
             public long I64() { ulong lo = U32(), hi = U32(); return (long)(lo | (hi << 32)); }
-            public string Str() { int n = (int)U32(); var s = Encoding.UTF8.GetString(d, p, n); p += n; return s; }
+            public string Str() { int n = (int)U32(); var s = SharedText.Get(d, p, n); p += n; return s; }
             // Shared boxes for the values parsed most (boxes can't change): the trees' boxed numbers were ~6 MB of the
             // 72 MB an activation's instantiations allocated on the PC (dotnet-trace's allocation ticks).
             static readonly object[] SmallLongs = MakeSmallLongs();

@@ -145,6 +145,7 @@ namespace Cuphead360.Engine
             RenderList.ForgetScene();
             Physics.ForgetScene();
             Typed.CleanAll();   // destroyed records hold nothing through the collection
+            SharedText.Clear();   // the strings shared so far go with their scene
             DropDestroyedPauseHandlers();
             var cands = new List<NObject>();
             foreach (var r in Objects.Live())

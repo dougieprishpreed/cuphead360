@@ -285,7 +285,7 @@ namespace Cuphead360.Player
 
         // ---- forced progress ("fight N all force") ----
         bool fightForce;
-        int forcePhaseFrames = 1500, forceStateIndex = -1, forceStateStart, forceKilledAt, forceBestFrame, forceLastPush, forceDoorAt, forceEndingSince, forceRetries;
+        int forcePhaseFrames = 1500, forceStateIndex = -1, forceStateStart, forceKilledAt, forceBestFrame, forceLastPush, forceDoorAt, forceClimbAt, forceEndingSince, forceRetries; int forceClimbTraces; bool forceClimbMoved;
         int forceEvents = -1, forceLastHit, forceNoTarget, forceIdlePushes;
         float forceBestX = float.MinValue, forcePathT;
         bool forceKillFailed, forceEndLogged;
@@ -293,7 +293,7 @@ namespace Cuphead360.Player
 
         void ResetForce()
         {
-            forceStateIndex = -1; forceStateStart = frame; forceKilledAt = 0; forceBestFrame = frame; forceLastPush = 0; forceDoorAt = 0;
+            forceStateIndex = -1; forceStateStart = frame; forceKilledAt = 0; forceBestFrame = frame; forceLastPush = 0; forceDoorAt = 0; forceClimbAt = 0;
             forceBestX = float.MinValue; forcePathT = 0; forceKillFailed = forceEndLogged = false; forceEndingSince = 0; forceRetries = 0; forceLevel = null;
             forceEvents = -1; forceLastHit = 0; forceNoTarget = 0; forceIdlePushes = 0;
         }
@@ -347,6 +347,7 @@ namespace Cuphead360.Player
                     forceStateIndex = idx; forceEvents = eventsReached; forceStateStart = frame; forceNoTarget = 0; forceIdlePushes = 0;
                     ScheduleCapture(frame, 150); ScheduleCapture(frame, Math.Max(300, turn - 120));
                 }
+                if (ForceClimb(p)) return;
                 if (forceKilledAt > 0 || frame - forceStateStart < turn) return;
                 // First through the part being fought (its own damage handler: sub-bosses die by their own code),
                 // 3% of the boss's health every 20 frames; the level's properties only when nothing takes it.
@@ -390,6 +391,81 @@ namespace Cuphead360.Player
             var tr = ((Component)pc.Managed).transform;
             if (trackedLevel != null && trackedLevel.GetType().Name.StartsWith("PlatformingLevel")) { ForceRun(tr); return; }
             ForceDoor(p, t, tr);
+        }
+
+        /// <summary>
+        /// Mortimer Freeze's third phase begins only when a player stands on the ice platforms his second phase's end
+        /// raises (SnowCultLevel.to_phase_3_cr: above y -80 and grounded); the fight policy never climbs, so until
+        /// JackFrost is active, every 2 s, the player jumps and, once in the air, is moved 80 above the lowest of them
+        /// over y -40, to fall onto it (LevelPlayerMotor.Move puts a grounded player back on the last step's ground, so
+        /// a move from the ground is undone; the platforms hold a player landing from above only). The pad is left alone
+        /// for a second after (the policy's ducks and jumps are down-jumps, through the platform). True while the climb
+        /// is awaited.
+        /// </summary>
+        bool ForceClimb(InputFrame.Pad p)
+        {
+            if (trackedLevel == null || TypeName(trackedLevel) != "SnowCultLevel" || phase != "JackFrost") return false;
+            var jf = Get(trackedLevel, "jackFrost") as Component;
+            if (jf == null || jf.gameObject.activeInHierarchy) return false;
+            Vector3? best = null; object bestPlat = null;
+            if (Get(jf, "presetPlatforms") is Array plats)
+                foreach (var o in plats)
+                    if (o is Component c && c != null && c.transform.position.y > -40f && (best == null || c.transform.position.y < best.Value.y)) { best = c.transform.position; bestPlat = o; }
+            var pc = PlayerController(LiveNow());
+            if (pc == null) return true;
+            object motor = null;
+            foreach (var c in pc.GameObject.Components)
+                if (c.Managed != null && TypeName(c.Managed) == "LevelPlayerMotor") motor = c.Managed;
+            var tr = ((Component)pc.Managed).transform;
+            int k = frame - forceClimbAt;
+            if (forceClimbAt > 0 && k < 70)
+            {
+                p.Buttons = PadButton.None; p.LX = p.LY = p.RX = p.RY = p.LT = p.RT = 0f;
+                if (!forceClimbMoved && best != null)
+                {
+                    if (k < 10) p.Buttons = PadButton.A;
+                    if (k >= 2 && Get(motor, "Grounded") is false)
+                    {
+                        forceClimbMoved = true;
+                        Console.WriteLine($"BOT force: the third phase waits for a climb; the player in the air at ({tr.position.x:0},{tr.position.y:0}) moved over the ice platform at ({best.Value.x:0},{best.Value.y:0}) at frame {frame}");
+                        tr.position = new Vector3(best.Value.x, best.Value.y + 80f, tr.position.z);
+                        if (++forceClimbTraces <= 3)
+                            foreach (var o in LiveNow())
+                                if (o is NBehaviour b && ReferenceEquals(b.Managed, bestPlat))
+                                {
+                                    var parts = new List<string>();
+                                    foreach (var c in b.GameObject.Components)
+                                        if (c is NCollider2D col) parts.Add($"collider live {col.Live} trigger {col.IsTrigger} layer {b.GameObject.Layer} box {(col.Live ? LiveBoxText(col) : "-")}");
+                                    Console.WriteLine("BOT climb: the platform: " + string.Join("; ", parts));
+                                }
+                        ScheduleCapture(frame, 40);
+                    }
+                }
+                else if (forceClimbTraces <= 3 && k % 4 == 2) ClimbTrace();
+                return true;
+            }
+            if (best == null || k < 120) return true;
+            forceClimbAt = frame; forceClimbMoved = false;
+            p.Buttons = PadButton.A; p.LX = p.LY = 0f;
+            return true;
+        }
+
+        static string LiveBoxText(NCollider2D col) { col.Shapes(); var r = col.AABB; return $"({r.xMin:0},{r.yMin:0})-({r.xMax:0},{r.yMax:0})"; }
+
+        /// <summary>The climb's landing, a line each 4 frames after a drop (three drops): where the player is, whether
+        /// the motor counts it grounded and what its ground probe found below.</summary>
+        void ClimbTrace()
+        {
+            var pc = PlayerController(LiveNow());
+            if (pc == null) return;
+            var tr = ((Component)pc.Managed).transform;
+            foreach (var c in pc.GameObject.Components)
+                if (c.Managed != null && TypeName(c.Managed) == "LevelPlayerMotor")
+                {
+                    var down = Get(Get(c.Managed, "directionManager"), "down");
+                    var hit = Get(down, "gameObject") as GameObject;
+                    Console.WriteLine($"BOT climb: frame {frame} the player at ({tr.position.x:0},{tr.position.y:0}) grounded {Get(c.Managed, "Grounded")} parent {(tr.parent != null ? tr.parent.name : "-")}; the probe below: {(hit != null ? hit.name : "-")} at {Get(down, "pos")} distance {Get(down, "distance")} able {Get(down, "able")}; velocity {Get(Get(c.Managed, "velocityManager"), "y")}");
+                }
         }
 
         /// <summary>A run-and-gun level: after five seconds without progress, the player a step further along its camera's path; at its end, past the exit.</summary>

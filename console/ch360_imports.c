@@ -1641,6 +1641,8 @@ void i5_ch3606_attack(wasmModuleInstance* inst, U32 what, U32 attack, U32 lead) 
     }
 }
 
+static void stack_note(const char* scene);
+
 /* A scene begins (SceneLoad's activation): the last one's list saved, this one's read. */
 static void learn_begin(const char* scene) {
     char path[768], line[512];
@@ -1650,6 +1652,7 @@ static void learn_begin(const char* scene) {
     learn_frame = 0;
     learn_far = -1;
     learn_asks = 0;
+    stack_note(scene != NULL && scene[0] ? scene : "-");
     if (scene == NULL || !scene[0] || strcmp(scene, "scene_load_helper") == 0 || strlen(scene) >= sizeof(learn_scene)) return;
     ch360_plat_texture_first(-1);   /* the scene before's first pages no longer kept for it */
     ch360_plat_texture_warm(-1);
@@ -2116,7 +2119,54 @@ void i5_ch3605_audio(wasmModuleInstance* inst, U32 samples, U32 frames) {
     ch360_plat_audio(srt_mem_ptr(samples), (int)frames);
 }
 
+/* The game thread's deepest stack use, logged at the first scene's start and when it went 64 KB deeper (a STACK line): the
+ * stack below the guest's entry is painted with a word at the start, and each check looks down from the deepest
+ * point seen until 64 KB of untouched paint. Both hosts commit the thread's stack whole (xsdk; CreateThread's commit
+ * size), so the paint costs no memory; it stops 2 MB short of the stack's end, so use past that shows as all of it. */
+#define STACK_PAINT 0x5354434Bu
+static size_t stack_bytes;
+static U32 *stack_top, *stack_lo, *stack_deep;
+static unsigned stack_logged_kb;
+
+static void stack_paint(U32* here) {
+    U32* p;
+    if (stack_bytes < (4u << 20)) return;
+    stack_top = here;
+    stack_lo = here - (stack_bytes - (2u << 20)) / 4;
+    stack_deep = here - (32u << 10) / 4;
+    for (p = stack_lo; p < stack_deep; p++) *(volatile U32*)p = STACK_PAINT;
+}
+
+static unsigned stack_used_kb(void) {
+    U32* p;
+    if (stack_lo == NULL) return 0;
+    p = stack_deep;
+    while (p > stack_lo) {
+        U32* q = p - (64u << 10) / 4;
+        U32* r;
+        if (q < stack_lo) q = stack_lo;
+        for (r = p - 1; r >= q && *(volatile U32*)r == STACK_PAINT; r--) {}
+        if (r < q) break;   /* 64 KB untouched: the deepest is p */
+        p = r;
+    }
+    stack_deep = p;
+    return (unsigned)(((const U8*)stack_top - (const U8*)stack_deep) >> 10);
+}
+
+static void stack_note(const char* scene) {
+    unsigned kb = stack_used_kb();
+    if (kb > 0 && (stack_logged_kb == 0 || kb >= stack_logged_kb + 64)) {
+        char line[200];
+        stack_logged_kb = kb;
+        snprintf(line, sizeof(line), "STACK the game thread's deepest use so far: %u KB of %u KB (at %s's start)\n", kb,
+                 (unsigned)(stack_bytes >> 10), scene);
+        ch360_plat_log(line, strlen(line));
+    }
+}
+
 static void run_start(void* p) {
+    volatile U32 here = 0;
+    stack_paint((U32*)&here);
     m6_playerExport6_X5Fstart((m6_playerInstance*)p);
 }
 
@@ -2364,6 +2414,7 @@ int ch360_start(unsigned stack_mb, int hw_thread) {
      * large native stack (the translated code recurses deeply); it calls
      * the imports above each frame, so the platform layer's renderer and
      * pads are used from that one thread. */
+    stack_bytes = (size_t)stack_mb * 1024 * 1024;
     if (srt_guest_start(run_start, &instance, (size_t)stack_mb * 1024 * 1024, hw_thread) != 0) {
         static const char msg[] = "ch360: guest thread failed\n";
         ch360_plat_log(msg, sizeof(msg) - 1);
