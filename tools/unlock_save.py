@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """unlock_save.py: a save slot with every level open, for testing levels one after another.
 
-    python tools/unlock_save.py --from <slot .sav> --to <slot .sav> [--keep Devil,Saltbaker] [--force]
+    python tools/unlock_save.py --from <slot .sav> --to <slot .sav> [--keep Devil,Saltbaker,Graveyard] [--force]
 
 Copies a save (its loadout, weapons and charms, its options) and marks every level completed on Normal with an A, so
 the world maps' gates (the bridges, the boats, the casino and the DLC's doors check completed levels, their difficulty
 and grade: PlayerData's level checks) let the player reach every level. The levels in --keep stay as they were (by
-default the Devil and Chef Saltbaker: the last fights, which play their endings when won, not marked won). Every level
+default the Devil and Chef Saltbaker: the last fights, which play their endings when won, not marked won; and the
+Graveyard, the Angel and Demon: the DLC graveyard's grave puzzle opens that fight for the Broken Relic, and once the
+fight is won the relic counts as levelled (CharmCurse.CalculateLevel) and the graves answer only to the replay code, so
+a Graveyard marked won with the puzzle unsolved leaves the puzzle dead, as the sixty-second run found). Every level
 can be replayed from the map; nothing else (coins, supers, the curse charm) changes.
 
 The game's save is plain JSON (PlayerData). The target slot is refused if it holds progress (a level played) unless
@@ -32,7 +35,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--from", dest="src", required=True)
     ap.add_argument("--to", dest="dst", required=True)
-    ap.add_argument("--keep", default="Devil,Saltbaker", help="levels left as they were (names from the game's Levels)")
+    ap.add_argument("--keep", default="Devil,Saltbaker,Graveyard",
+                    help="levels left as they were (names from the game's Levels)")
     ap.add_argument("--force", action="store_true", help="replace a slot that holds progress")
     a = ap.parse_args()
     raw = open(a.src, "rb").read()

@@ -51,14 +51,22 @@ namespace Cuphead360.Player
         static float GetFloat(object o, string name) => Get(o, name) switch { float v => v, int i => i, _ => float.NaN };
 
         /// <summary>TYPE.MEMBER[.MEMBER...] as text: a game type's static member, then members of what each holds
-        /// (@TYPE: the first live object of that type, then its members; @TYPE alone: where it is).</summary>
+        /// (@TYPE: the first live object of that type, then its members; @TYPE alone: where it is; @TYPE~NAME: the live
+        /// one on the game object NAME).</summary>
         static string Show(string path)
         {
             var parts = path.Split('.');
+            string named = null;
+            int hash = parts[0].IndexOf('~');
+            if (hash > 0) { named = parts[0].Substring(hash + 1); parts[0] = parts[0].Substring(0, hash); }
             var t = GameType(parts[0].TrimStart('@'));
             if (t != null && parts[0].StartsWith("@"))
             {
-                var found = UnityEngine.Object.FindObjectOfType(t);
+                UnityEngine.Object found = null;
+                if (named == null) found = UnityEngine.Object.FindObjectOfType(t);
+                else
+                    foreach (var each in UnityEngine.Object.FindObjectsOfType(t))
+                        if (each is Component oc && oc.gameObject.name == named) { found = each; break; }
                 if (found == null) return "(none)";
                 object v = found;
                 if (parts.Length == 1 && found is Component c)
