@@ -302,6 +302,13 @@ gigabyte for each of the player's large files; `--jobs 4` compiles four at
 once on a PC with the memory for it). The first build takes 30 to 60
 minutes; after a change only what changed is compiled again.
 
+The XEX links Cuphead360's own copy of xsdk with `console/xsdk/patches`
+applied, not `/opt/ctr360-xsdk/xsdk` itself: `console/xsdk/deps.sh` makes it
+in `/opt/cuphead360-xsdk/deps/xsdk` the first time (a clone of step 6's
+checkout). The patch lets 1080i and 480i outputs show the game's 1280x720,
+scaled as on 720p and 1080p ones; without it a console set to 1080i or 480i
+goes straight back to the dashboard.
+
 **Check:** it ends with `BUILD_CONSOLE OK: xsdk`, and
 `work\console\xsdk\default.xex` (about 100 MB) and `work\console\xsdk\licenses`
 exist.
@@ -405,6 +412,16 @@ For playing every level through as a test, `invincible.txt` next to
 invincibility on: hits and pits
 take no hearts. The log's first lines say so. Delete it for normal play.
 On the PC the same switch is the player's `--invincible 1` argument.
+
+On a console whose dashboard is set to 1080i or 480i, the game's 1280x720 is
+scaled onto the interlaced output the way the console's own menus are. If the
+picture there jitters, sits half-height or is offset, `interlace.txt` next to
+`default.xex` tries another way: one number, such as `0x22`. Its `0x1` and `0x2`
+part counts the vertical scale over a field's or the whole frame's lines; its
+`0x10`, `0x20` or `0x30` part starts the second field at the console's own
+offset, one line below the first, or with the first. The two `display:`
+lines in `default.log` show what the console set and what the game chose. 720p,
+1080p and 480p outputs never read the file.
 
 To see where a level's frames wait for textures without a console run, run
 the PC host (`work/console/native/host_native.exe`) with

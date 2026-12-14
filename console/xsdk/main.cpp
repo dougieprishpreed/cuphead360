@@ -34,6 +34,7 @@
 #include <vulkan/vulkan.h>
 #include <vulkan4xenon.h>
 #include <xsdk/audio.h>
+#include <xsdk/display.h>
 #include <xsdk/kernel.h>
 #include <xsdk/log.h>
 #include <xsdk/present.h>
@@ -5448,6 +5449,22 @@ int main() {
             logf("invincible.txt: the player takes no damage (for playing every level through as a test)");
         }
     }
+#ifdef XSDK_DISPLAY_HAS_INTERLACE_VARIANT
+    // game:\interlace.txt: how 1280x720 is scaled onto a 1080i or 480i output, for trying the alternatives on a console
+    // (xsdk/display.h, xsdk_display_interlace_variant, console/xsdk/patches): one number, 0x22 for example. 0x1/0x2: the
+    // vertical factor over a field's or the frame's lines; 0x10/0x20/0x30: the bottom field starts at the kernel's
+    // offset, one line below the top, or with the top. Read before the renderer opens the display. Without it the
+    // scaling follows the kernel's own there; progressive outputs never read the setting.
+    if (FILE* q = fopen("game:/interlace.txt", "rb")) {
+        char text[32] = {0};
+        size_t n = fread(text, 1, sizeof(text) - 1, q);
+        fclose(q);
+        text[n] = 0;
+        unsigned long variant = strtoul(text, NULL, 0);
+        xsdk_display_interlace_variant((uint32_t)variant);
+        logf("interlace.txt: interlaced outputs scaled by variant 0x%lX", variant);
+    }
+#endif
     unsigned f, t;
     memory_mb(&f, &t);
     logf("memory at start: %u MB free of %u MB", f, t);

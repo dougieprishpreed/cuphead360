@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Builds default.xex with the open xSDK toolchain (Linux, or WSL on Windows).
 # Defaults: the CTR360-XSDK distro's shared checkouts in /opt/ctr360-xsdk
-# (read only: their libraries must be built already), this project's output
-# in /opt/cuphead360-xsdk. The translated player comes from work/managed/c
+# (read only: their libraries must be built already) but xsdk, which is
+# Cuphead360's own patched copy (console/xsdk/deps.sh, run first), and this
+# project's output in /opt/cuphead360-xsdk. The translated player comes from work/managed/c
 # (tools/build_managed.py --stage wasm,c); the wasm runtime from Spire360
 # next to this repository.
 #
@@ -19,7 +20,11 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 DEPS=/opt/ctr360-xsdk
-XSDK="${XSDK:-$DEPS/xsdk}"
+# xsdk with console/xsdk/patches applied (interlaced outputs), unless XSDK names another.
+if [ -z "${XSDK:-}" ]; then
+  XSDK=/opt/cuphead360-xsdk/deps/xsdk
+  XSDK="$XSDK" bash "$ROOT/console/xsdk/deps.sh"
+fi
 VULKAN4XENON="${VULKAN4XENON:-$DEPS/vulkan4xenon}"
 GLSLANG="${GLSLANG:-$DEPS/glslang/build-host/StandAlone/glslang}"
 XSDK_TOOLCHAIN="${XSDK_TOOLCHAIN:-$DEPS/toolchain}"
@@ -58,6 +63,12 @@ if [ -n "$COMMIT" ] &&
   COMMIT="$COMMIT+"
 fi
 
+# The toolchain file (and with it xsdk's headers, linker script and library) is cached at the first configure: a build
+# folder configured with another xsdk is configured again (its objects stay; changed command lines rebuild them).
+if [ -f "$OUT/cmake/CMakeCache.txt" ] && ! grep -q "^CMAKE_EXE_LINKER_FLAGS:STRING=.* $XSDK/src/xsdk.ld" "$OUT/cmake/CMakeCache.txt"; then
+  echo "the build folder was configured with another xsdk: configuring again with $XSDK"
+  rm -f "$OUT/cmake/CMakeCache.txt"
+fi
 cmake -S "$ROOT/console/xsdk" -B "$OUT/cmake" -G Ninja \
   -DCMAKE_TOOLCHAIN_FILE="$XSDK/cmake/xsdk.cmake" -DXSDK_TOOLCHAIN="$XSDK_TOOLCHAIN" -DCMAKE_BUILD_TYPE=Release \
   -DVULKAN4XENON="$VULKAN4XENON" -DCH360_SHADERS="$SH" -DCH360_PLAYER_C="$PLAYER" -DCH360_RUNTIME="$CH360_RUNTIME" \
