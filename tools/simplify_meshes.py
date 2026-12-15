@@ -317,8 +317,8 @@ def bc3_mask(path, region, keep):
     bw = (w + 3) // 4
     x0, y0, x1, y1 = region
     cleared = 0
-    for by in range(y0 // 4, y1 // 4):
-        for bx in range(x0 // 4, x1 // 4):
+    for by in range(max(0, y0 // 4), min(h // 4, y1 // 4)):   # (a tile holds part of the region)
+        for bx in range(max(0, x0 // 4), min(w // 4, x1 // 4)):
             sub = keep[by * 4 - y0:by * 4 - y0 + 4, bx * 4 - x0:bx * 4 - x0 + 4]
             if sub.all():
                 continue
@@ -360,17 +360,15 @@ def clear_outside(data, jobs):
         boxes = by_hash.get(cc.fnv64(pk))
         x, y, w, h = rect
         cx, cy = (x + w / 2) / W, (y + h / 2) / H
-        box = next((b for b in boxes or [] if b[0] <= cx <= b[2] and b[1] <= cy <= b[3]), None)
-        if box is None:
-            print('  %s: not on a sprite page (no box in ctexmap.bin): left as its cover' % name)
-            continue
-        tkey = targets[box[8]]
-        tpath = os.path.join(data, 'ctexc', tkey + '.ctx')
-        if not os.path.exists(tpath):
-            continue
-        with open(tpath, 'rb') as f:
-            _, kind, PW, PH = struct.unpack_from('<4sIII', f.read(16), 0)
-        offx, offy = int(round(box[5] * PW)), int(round(box[7] * PH))
+        # a sprite cut into tiles (cluster_console.py tile_pages): each tile holding part of its rectangle
+        here = cc.tile_group(boxes or [], x / W, y / H, (x + w) / W, (y + h) / H)
+        if not here:
+            box = next((b for b in boxes or [] if not (len(b) > 9 and b[9]) and b[0] <= cx <= b[2] and
+                        b[1] <= cy <= b[3]), None)
+            if box is None:
+                print('  %s: not on a sprite page (no box in ctexmap.bin): left as its cover' % name)
+                continue
+            here = [box]
         # the box cluster_console.py copied (its rectangle widened by MARGIN, out to whole blocks)
         bx0 = max(0, int(np.floor((x - cc.MARGIN) / 4)) * 4)
         by0 = max(0, int(np.floor((y - cc.MARGIN) / 4)) * 4)
@@ -381,11 +379,19 @@ def clear_outside(data, jobs):
         for a, b, c in tris:
             dr.polygon([(tx[k][0] - bx0, tx[k][1] - by0) for k in (a, b, c)], fill=255, outline=255)
         keep = grow(np.asarray(img) > 0, PAD + 1)
-        n = bc3_mask(tpath, (bx0 + offx, by0 + offy, bx1 + offx, by1 + offy), keep)
-        if n is None:
-            print('  %s: its page %s isn\'t BC3: left as its cover' % (name, tkey))
-        else:
-            print('  %s: drawn as its rectangle; %d of its texels outside its mesh cleared on %s' % (name, n, tkey))
+        for box in here:
+            tkey = targets[box[8]]
+            tpath = os.path.join(data, 'ctexc', tkey + '.ctx')
+            if not os.path.exists(tpath):
+                continue
+            with open(tpath, 'rb') as f:
+                _, kind, PW, PH = struct.unpack_from('<4sIII', f.read(16), 0)
+            offx, offy = int(round(box[5] * PW)), int(round(box[7] * PH))
+            n = bc3_mask(tpath, (bx0 + offx, by0 + offy, bx1 + offx, by1 + offy), keep)
+            if n is None:
+                print('  %s: its page %s isn\'t BC3: left as its cover' % (name, tkey))
+            else:
+                print('  %s: drawn as its rectangle; %d of its texels outside its mesh cleared on %s' % (name, n, tkey))
 
 
 def main():

@@ -268,6 +268,8 @@ void ch360_player_data_close(void);
 extern int ch360_ctex_pack;
 /* Items drawn from an atlas page that no sprite rectangle held (kept on the halved page). */
 unsigned ch360_remap_misses(void);
+/* Items drawn as one item per tile of a sprite cut into tiles (the DLC island map's layers), counted. */
+unsigned ch360_remap_split_items(void);
 /* The sprite table's atlas pages (and its sprites' boxes, sprite pages). */
 unsigned ch360_remap_counts(unsigned* boxes, unsigned* targets);
 /* The player's linear memory, in KB (committed as it grows). */

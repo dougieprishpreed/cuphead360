@@ -2203,6 +2203,14 @@ bool Renderer::make_image(Tex& t, VkFormat format, int w, int h, VkImageUsageFla
     VkMemoryRequirements req;
     vkGetImageMemoryRequirements(dev_, t.image, &req);
     size_t size = (size_t)req.size;
+    // The floors here and in the read-ahead keep room for pages of PAGE_MAX at most (tools/cluster_console.py cuts
+    // larger sprites into tiles): a larger one also takes a staging buffer and a decode buffer of its size past them.
+    if (size > PAGE_MAX && !(usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)) {
+        static unsigned over_page_max;
+        if (over_page_max++ < 8)
+            logf("vk: a %dx%d texture of %u KB, over the %u KB a page is kept room for (%s)", w, h, (unsigned)(size >> 10),
+                 (unsigned)(PAGE_MAX >> 10), t.key.empty() ? "made at run time" : t.key.c_str());
+    }
     if (texture_bytes_ + size > TEXTURE_BUDGET) release_unused(texture_bytes_ + size - TEXTURE_BUDGET);
     unsigned free_mb, total_mb;
     memory_mb(&free_mb, &total_mb);
@@ -2335,6 +2343,18 @@ unsigned char* Renderer::staging(size_t bytes, VkBuffer* buf, VkDeviceSize* off)
         return ring_map_ + *off;
     }
     flush_uploads();
+    // A buffer of its own (cached memory: the heap's) takes as much again as the image, which the floor in make_image
+    // didn't count: room for it first, and said (a page larger than the ring: none should be now).
+    {
+        unsigned free_mb, total_mb;
+        memory_mb(&free_mb, &total_mb);
+        unsigned need_mb = MEMORY_FLOOR_MB + (unsigned)(need >> 20) + 1;
+        if (free_mb < need_mb) release_unused((size_t)(need_mb - free_mb) << 20);
+        static unsigned own_buffers;
+        if (own_buffers++ < 8)
+            logf("vk: %u KB of upload data, more than the %u KB staging ring: a buffer of its own (%u MB free before)",
+                 (unsigned)(bytes >> 10), (unsigned)(STAGING_RING >> 10), free_mb);
+    }
     VkBuffer sb;
     VkDeviceMemory sm;
     void* map = NULL;
@@ -4489,9 +4509,18 @@ extern "C" void ch360_mm_end(const char* prev_kind, double prev_since) {
 // vulkan4xenon's memory from the GPU's pages (MmAllocatePhysicalMemoryEx, MmFreePhysicalMemory), marked (the link wraps
 // them: CMakeLists.txt).
 extern "C" volatile uint32_t* __real_xsdk_gpu_alloc(uint32_t size_bytes);
+// One slower than GPU_ALLOC_SLOW_MS is logged (the slowest seen in passing loads' black boxes was 13 ms; the sixty-third
+// run froze 26 ms into one, a 12.5 MB page's).
+const double GPU_ALLOC_SLOW_MS = 20.0;
 extern "C" volatile uint32_t* __wrap_xsdk_gpu_alloc(uint32_t size_bytes) {
     MmStage stage("GPU memory: allocating");
-    return __real_xsdk_gpu_alloc(size_bytes);
+    double t0 = now_ms();
+    volatile uint32_t* m = __real_xsdk_gpu_alloc(size_bytes);
+    double ms = now_ms() - t0;
+    if (ms >= GPU_ALLOC_SLOW_MS)
+        logf("vk: GPU memory: %u KB took %.0f ms (%u MB free at the last sample)", size_bytes >> 10, ms,
+             (unsigned)g_last_free_mb);
+    return m;
 }
 extern "C" void __real_xsdk_gpu_free(volatile uint32_t* memory);
 extern "C" void __wrap_xsdk_gpu_free(volatile uint32_t* memory) {

@@ -22,16 +22,21 @@ page holds, nothing re-encoded. A sprite's animation is its name without
 the frame number (veggie_onion_idle_0004 -> veggie_onion_idle); each
 animation takes pages of its own (small ones share, in name order), each
 packed at the width that wastes least, 4 MB at most (a sprite larger than
-that alone on a page). Writes <data>/ctexc/<atlas>_c<N>.ctx (convert_console.py's
-CTX1 format) and <data>/ctexc/ctexmap.bin, which console/ch360_imports.c
+that alone on a page, then cut into tiles: tile_pages). Writes <data>/ctexc/<atlas>_c<N>.ctx (convert_console.py's
+CTX1 format; a tile <atlas>_c<N>_t<M>.ctx) and <data>/ctexc/ctexmap.bin, which console/ch360_imports.c
 (remap_load) reads from the texture pack:
 
   'CHRM' u32 version (1) pages boxes targets string-bytes
   pages:   u32 hash_hi hash_lo first count   (FNV-1a 64 of the page's key, sorted)
   boxes:   f32 u0 v0 u1 v1 (the sprite's rect and a texel, in the page's uv)
-           f32 su ou sv ov (u' = u * su + ou on the target), u32 target
+           f32 su ou sv ov (u' = u * su + ou on the target), u32 target (TILE_BIT set: one of a sprite's tiles, the
+           part of its rect that tile owns; its tiles' boxes abut along the cuts)
   targets: u32 offset of the target's key in the strings
   strings: the keys, each NUL-terminated
+
+    cluster_console.py --data work/GameData --tile-only
+
+cuts the pages of an existing layout that are over 4 MB into tiles and rewrites the table (no ctex4k needed).
 
 Deterministic. Everything written comes from the player's own game files.
 """
@@ -56,6 +61,15 @@ POOL_CAP = int(1024 * 1024 * 0.85)  # texels of small animations a shared page t
 # 33-37 MB free (the eighteenth run), so they were drawn without their textures.
 BIG_CAP = int(2048 * 2048 * 0.85)
 MAX_WIDTH = 2048                    # page width, unless one sprite is wider
+# A page over this (one sprite larger than a page takes, alone on it) is cut into tiles of at most BIG_CAP texels.
+# The console keeps its memory floors for pages of 4 MB at most (console/xsdk/main.cpp PAGE_MAX): the DLC island map's
+# four layers (6.5-12.5 MB pages, the water's 4352 x 3004) each took an image, a staging buffer and a decode buffer of
+# that size at once, past those floors, and the console froze making the water's on the first trip to that island
+# (the fifty-fifth, fifty-sixth, fifty-eighth, fifty-ninth and sixty-third runs).
+PAGE_BYTES_MAX = 4 << 20
+TILE_PAD = 4                        # texels of the neighbouring tiles copied around each (one DXT block; bilinear
+                                    # filtering reads half a texel past the cut)
+TILE_BIT = 0x80000000               # in a box's target: one of a sprite's tiles
 
 
 def fnv64(key):
@@ -119,7 +133,8 @@ def atlases(objects, only=None):
 
 
 def read_table(path):
-    """An existing ctexmap.bin: [(source page hash, [(u0, v0, u1, v1, su, ou, sv, ov, target index)])], [target keys]."""
+    """An existing ctexmap.bin: [(source page hash, [(u0, v0, u1, v1, su, ou, sv, ov, target index, tile)])], [target
+    keys]; tile 1 for a tile's box (TILE_BIT, taken off the index)."""
     d = open(path, "rb").read()
     magic, version, npages, nboxes, ntargets, nstrings = struct.unpack_from("<4s5I", d, 0)
     if magic != b"CHRM" or version != 1:
@@ -128,11 +143,167 @@ def read_table(path):
     heads = [struct.unpack_from("<4I", d, at + 16 * i) for i in range(npages)]
     at += 16 * npages
     boxes = [struct.unpack_from("<8fI", d, at + 36 * i) for i in range(nboxes)]
+    boxes = [b[:8] + (b[8] & ~TILE_BIT, 1 if b[8] & TILE_BIT else 0) for b in boxes]
     at += 36 * nboxes
     offs = struct.unpack_from("<%dI" % ntargets, d, at)
     strings = d[at + 4 * ntargets:]
     keys = [strings[o:strings.index(b"\0", o)].decode("utf-8") for o in offs]
     return [((hi << 32) | lo, boxes[first:first + count]) for hi, lo, first, count in heads], keys
+
+
+def write_table(out_dir, pages, targets):
+    """ctexmap.bin from [(source page hash, [box])] and the target keys (a box's tenth value, if any: a tile's)."""
+    pages = sorted(pages)
+    strings = bytearray()
+    offs = []
+    for t in targets:
+        offs.append(len(strings))
+        strings += t.encode("utf-8") + b"\0"
+    blob = bytearray(b"CHRM" + struct.pack("<5I", 1, len(pages), sum(len(v) for _, v in pages), len(targets), len(strings)))
+    first = 0
+    for h, boxes in pages:
+        blob += struct.pack("<4I", h >> 32, h & 0xFFFFFFFF, first, len(boxes))
+        first += len(boxes)
+    for h, boxes in pages:
+        for b in boxes:
+            blob += struct.pack("<8fI", *(tuple(b[:8]) + (b[8] | (TILE_BIT if len(b) > 9 and b[9] else 0),)))
+    for o in offs:
+        blob += struct.pack("<I", o)
+    blob += strings
+    with open(os.path.join(out_dir, "ctexmap.bin.tmp"), "wb") as f:
+        f.write(blob)
+    os.replace(os.path.join(out_dir, "ctexmap.bin.tmp"), os.path.join(out_dir, "ctexmap.bin"))
+
+
+def write_page(dst, kind, w, h, payload):
+    """A CTX1 page; an unchanged page keeps its file (and time: stage_console.py packs again only for changes)."""
+    head = b"CTX1" + struct.pack("<6I", kind, w, h, w, h, len(payload))
+    if not (os.path.exists(dst) and os.path.getsize(dst) == len(head) + len(payload) and open(dst, "rb").read() == head + payload):
+        with open(dst + ".tmp", "wb") as f:
+            f.write(head)
+            f.write(payload)
+        os.replace(dst + ".tmp", dst)
+
+
+def tile_grid(w, h):
+    """(columns, rows): the fewest tiles of a w x h page, each with its padding at most MAX_WIDTH wide and BIG_CAP texels."""
+    best = None
+    for cols in range(1, 65):
+        tw = -(-w // cols) + 2 * TILE_PAD + 4
+        if tw > MAX_WIDTH:
+            continue
+        for rows in range(1, 65):
+            th = -(-h // rows) + 2 * TILE_PAD + 4
+            if ((tw + 31) // 32 * 32) * th <= BIG_CAP:
+                if best is None or cols * rows < best[0] * best[1]:
+                    best = (cols, rows)
+                break
+    if best is None:
+        sys.exit("a %dx%d page can't be cut into tiles" % (w, h))
+    return best
+
+
+def tile_cuts(n, parts):
+    """Where a length n is cut into parts, on whole 4 x 4 blocks."""
+    return [0] + [int(round(n * i / parts / 4.0)) * 4 for i in range(1, parts)] + [n]
+
+
+def tile_group(boxes, u0, v0, u1, v1):
+    """The tile boxes (of one page's boxes) of a page cut into tiles that hold the uv rectangle together, or [].
+    A cut's edge is the same float in both tiles' boxes, so one page's tiles join edge to edge; another sprite's tiles
+    overlapping them (sprite rectangles overlap on the atlases) don't (console/ch360_imports.c remap_tiles)."""
+    def abuts(a, b):
+        return (((a[2] == b[0] or a[0] == b[2]) and a[1] == b[1] and a[3] == b[3]) or
+                ((a[3] == b[1] or a[1] == b[3]) and a[0] == b[0] and a[2] == b[2]))
+    cand = [b for b in boxes if len(b) > 9 and b[9] and b[0] < u1 and b[2] > u0 and b[1] < v1 and b[3] > v0]
+    left = list(cand)
+    while left:
+        group = [left.pop(0)]
+        for g in group:
+            more = [b for b in left if abuts(g, b)]
+            left = [b for b in left if b not in more]
+            group += more
+        bu0, bv0 = min(b[0] for b in group), min(b[1] for b in group)
+        bu1, bv1 = max(b[2] for b in group), max(b[3] for b in group)
+        area = sum((b[2] - b[0]) * (b[3] - b[1]) for b in group)
+        span = (bu1 - bu0) * (bv1 - bv0)
+        if bu0 <= u0 and bv0 <= v0 and bu1 >= u1 and bv1 >= v1 and abs(area - span) <= span * 1e-5:
+            return group
+    return []
+
+
+def tile_pages(out_dir, pages, targets):
+    """Pages over PAGE_BYTES_MAX cut into tiles, each a page of its own (<key>_t<n>, TILE_PAD texels of its neighbours
+    around it, its width out to 32s), the page itself removed. A box on such a page that reaches more than one tile
+    becomes a box per tile: its match the part of its rect the tile owns (the tiles' parts abut along the cuts, the same
+    floats on both sides), its scale and offset onto the tile, TILE_BIT; console/ch360_imports.c (remap_split) draws an
+    item spanning them as one item per tile, its triangles clipped to each part. Returns (pages, targets, the pages cut
+    as {key: [tile keys]})."""
+    big = {}
+    for t, key in enumerate(targets):
+        try:
+            with open(os.path.join(out_dir, key + ".ctx"), "rb") as f:
+                magic, kind, w, h, ow, oh, n = struct.unpack("<4s6I", f.read(28))
+        except (OSError, struct.error):
+            continue
+        if magic == b"CTX1" and kind in (1, 2) and n > PAGE_BYTES_MAX:
+            big[t] = (key, kind, w, h)
+    if not big:
+        return pages, targets, {}
+    keep = [t for t in range(len(targets)) if t not in big]
+    index = {t: i for i, t in enumerate(keep)}
+    new_targets = [targets[t] for t in keep]
+    tiles, cut = {}, {}
+    for t, (key, kind, W, H) in sorted(big.items()):
+        _, _, _, data = read_ctx(os.path.join(out_dir, key + ".ctx"))
+        bs = 8 if kind == 1 else 16
+        src = np.frombuffer(data, np.uint8).reshape(H // 4, W // 4, bs)
+        cols, rows = tile_grid(W, H)
+        xs, ys = tile_cuts(W, cols), tile_cuts(H, rows)
+        cells = []
+        for r in range(rows):
+            for c in range(cols):
+                cx0, cx1 = max(0, xs[c] - TILE_PAD), min(W, xs[c + 1] + TILE_PAD)
+                cy0, cy1 = max(0, ys[r] - TILE_PAD), min(H, ys[r + 1] + TILE_PAD)
+                TW, TH = (cx1 - cx0 + 31) // 32 * 32, cy1 - cy0
+                out = np.zeros((TH // 4, TW // 4, bs), np.uint8)
+                if kind == 1:
+                    out[..., 4:] = 0xFF   # three-colour mode, every texel index 3: transparent
+                out[:, :(cx1 - cx0) // 4] = src[cy0 // 4:cy1 // 4, cx0 // 4:cx1 // 4]
+                tkey = "%s_t%d" % (key, len(cells))
+                write_page(os.path.join(out_dir, tkey + ".ctx"), kind, TW, TH, out.tobytes())
+                cells.append((len(new_targets), xs[c], ys[r], xs[c + 1], ys[r + 1], cx0, cy0, TW, TH,
+                              c == 0, r == 0, c == cols - 1, r == rows - 1))
+                new_targets.append(tkey)
+        tiles[t] = (W, H, cells)
+        cut[key] = [new_targets[e[0]] for e in cells]
+        os.remove(os.path.join(out_dir, key + ".ctx"))
+        print("cluster_console: %s (%dx%d, %.1f MB) cut into %d x %d tiles" % (key, W, H, len(data) / 2**20, cols, rows),
+              flush=True)
+    out_pages = []
+    for h, boxes in pages:
+        nb = []
+        for b in boxes:
+            if b[8] not in tiles:
+                nb.append(tuple(b[:8]) + (index[b[8]],) + tuple(b[9:10]))
+                continue
+            u0, v0, u1, v1, su, ou, sv, ov = b[:8]
+            W, H, cells = tiles[b[8]]
+            parts = []
+            for ti, x0, y0, x1, y1, cx0, cy0, TW, TH, left, top, right, bottom in cells:
+                # the tile's own part in the source page's uv (the page's texel x is (u * su + ou) * W)
+                a0 = u0 if left else max(u0, (x0 / W - ou) / su)
+                a1 = u1 if right else min(u1, (x1 / W - ou) / su)
+                c0 = v0 if top else max(v0, (y0 / H - ov) / sv)
+                c1 = v1 if bottom else min(v1, (y1 / H - ov) / sv)
+                if a1 > a0 and c1 > c0:
+                    parts.append((a0, c0, a1, c1, su * W / TW, (ou * W - cx0) / TW, sv * H / TH, (ov * H - cy0) / TH, ti))
+            if len(parts) == 1:   # wholly on one tile: an ordinary box, its whole rect
+                nb.append(tuple(b[:4]) + parts[0][4:] + (0,))
+            else:
+                nb += [p + (1,) for p in parts]
+        out_pages.append((h, nb))
+    return out_pages, new_targets, cut
 
 
 class Page:
@@ -195,6 +366,9 @@ def main():
     ap.add_argument("--merge", action="store_true",
                     help="with --only: cut those atlases again and keep the rest of the existing table and pages "
                          "(<data>/ctex4k then needs only their pages)")
+    ap.add_argument("--tile-only", action="store_true",
+                    help="only cut the existing layout's pages over 4 MB into tiles (tile_pages) and rewrite the table; "
+                         "prints each cut page's tiles as 'TILES <page> <tile> ...'")
     a = ap.parse_args()
     if a.merge and not a.only:
         sys.exit("--merge goes with --only")
@@ -202,6 +376,15 @@ def main():
     full = os.path.join(a.data, "ctex4k")
     out_dir = os.path.join(a.data, "ctexc")
     os.makedirs(out_dir, exist_ok=True)
+    if a.tile_only:
+        pages, targets = read_table(os.path.join(out_dir, "ctexmap.bin"))
+        pages, targets, cut = tile_pages(out_dir, pages, targets)
+        write_table(out_dir, pages, targets)
+        for key, tl in sorted(cut.items()):
+            print("TILES %s %s" % (key, " ".join(tl)))
+        print("cluster_console: %d pages cut into tiles; %d sprite pages, %d boxes" % (
+            len(cut), len(targets), sum(len(v) for _, v in pages)))
+        return 0
     t0 = time.time()
     found = atlases(objects, a.only)
     print("cluster_console: %d atlases, %d sprites (%.0f s)" % (len(found), sum(len(s) for _, _, s in found), time.time() - t0), flush=True)
@@ -396,31 +579,14 @@ def main():
         order = sorted(keep_t)
         index = {t: i for i, t in enumerate(order)}
         base = len(order)
-        merged = [(h, [b[:8] + (index[b[8]],) for b in boxes]) for h, boxes in keep_p]
+        merged = [(h, [b[:8] + (index[b[8]],) + b[9:] for b in boxes]) for h, boxes in keep_p]
         merged += [(h, [b[:8] + (b[8] + base,) for b in boxes]) for h, boxes in pages]
         print("cluster_console: merged: %d source pages and %d sprite pages kept, %d and %d cut again"
               % (len(keep_p), base, len(pages), len(targets)), flush=True)
         pages = sorted(merged)
         targets = [old_targets[t] for t in order] + targets
-    strings = bytearray()
-    offs = []
-    for t in targets:
-        offs.append(len(strings))
-        strings += t.encode("utf-8") + b"\0"
-    blob = bytearray(b"CHRM" + struct.pack("<5I", 1, len(pages), sum(len(v) for _, v in pages), len(targets), len(strings)))
-    first = 0
-    for h, boxes in pages:
-        blob += struct.pack("<4I", h >> 32, h & 0xFFFFFFFF, first, len(boxes))
-        first += len(boxes)
-    for h, boxes in pages:
-        for b in boxes:
-            blob += struct.pack("<8fI", *b)
-    for o in offs:
-        blob += struct.pack("<I", o)
-    blob += strings
-    with open(os.path.join(out_dir, "ctexmap.bin.tmp"), "wb") as f:
-        f.write(blob)
-    os.replace(os.path.join(out_dir, "ctexmap.bin.tmp"), os.path.join(out_dir, "ctexmap.bin"))
+    pages, targets, _ = tile_pages(out_dir, pages, targets)
+    write_table(out_dir, pages, targets)
     # pages an earlier layout wrote that this one doesn't (stage_console.py packs every page here)
     if not a.only or a.merge:
         keep = set(t + ".ctx" for t in targets)

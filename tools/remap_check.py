@@ -18,6 +18,7 @@ _, ver, npages, nboxes, ntargets, sb = struct.unpack_from('<4s5I', m, 0)
 BS = 44 if ver == 2 else 36
 pages = [struct.unpack_from('<4I', m, 24 + 16 * i) for i in range(npages)]
 boxes = [struct.unpack_from('<8fI', m, 24 + 16 * npages + BS * i) for i in range(nboxes)]
+boxes = [b[:8] + (b[8] & 0x7FFFFFFF,) for b in boxes]   # a tile's box: its target's top bit (cluster_console.py TILE_BIT)
 toff = 24 + 16 * npages + BS * nboxes
 tnames = []
 strings = m[toff + 4 * ntargets:]

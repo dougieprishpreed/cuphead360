@@ -120,6 +120,7 @@ static unsigned tween_cur;
 /* A move larger than this (pixels) is a jump, not a move: not carried on (a teleport, a respawn, a new camera). */
 #define TWEEN_MAX_MOVE 96.0f
 static void tween_item(unsigned idx, U32 key, int affine, float b0, float b1);
+static void tween_items(unsigned from, U32 key, int affine, float b0, float b1);
 static ch360_vertex* draw_verts;
 static unsigned draw_view_count, draw_view_cap, draw_item_count, draw_item_cap, draw_vert_count, draw_vert_cap;
 static double draw_build_ms;
@@ -209,6 +210,7 @@ static void draw_item_box(ch360_item* it) {
  * more textures at them) and the halved page. */
 typedef struct remap_page {
     unsigned hi, lo, first, count, last;
+    unsigned tiles;   /* boxes of a sprite cut into tiles among its boxes (RM_TILE) */
     /* REMAP_GRID x REMAP_GRID cells over the page's uv: the boxes each cell
      * meets, built on the page's first item. A scan of all its boxes per item
      * was 34 ms a frame on the console in the first run-and-gun level. */
@@ -223,6 +225,15 @@ typedef struct remap_box {
      * sprite's texels; all set: the whole box (version 1, or a sprite copied whole). */
     unsigned mask_lo, mask_hi;
 } remap_box;
+/* A sprite larger than a sprite page takes (the DLC island map's water, land and top layers: pages of 6.5-12.5 MB) is
+ * cut by tools/cluster_console.py into tiles of at most 4 MB, each on a page of its own with a block of its neighbours'
+ * texels around it: the console's memory floors are kept for pages of 4 MB at most (main.cpp PAGE_MAX), and the
+ * console froze making the water's 12.5 MB page on the first trip to that island. Each tile's box (its target's top
+ * bit set) holds the part of the sprite's rectangle that tile owns; the parts abut along the cuts. An item spanning
+ * tiles is drawn as one item per tile, its triangles clipped to each part in uv (remap_split). */
+#define RM_TILE 0x80000000u
+#define RM_TARGET(b) ((b)->target & ~RM_TILE)
+#define REMAP_TILES_MAX 16
 
 int ch360_ctex_pack = -1;
 static remap_page* rm_pages;
@@ -336,6 +347,7 @@ static void remap_load(void) {
         rm_pages[i].last = 0;
         rm_pages[i].grid = NULL;
         rm_pages[i].prefetched = 0;
+        rm_pages[i].tiles = 0;
     }
     for (i = 0; i < rm_box_count; i++) {
         const U8* p = d + 24 + rm_page_count * 16 + i * bs;
@@ -350,6 +362,11 @@ static void remap_load(void) {
         rm_boxes[i].target = le32(p + 32);
         rm_boxes[i].mask_lo = version == 2 ? le32(p + 36) : 0xFFFFFFFFu;
         rm_boxes[i].mask_hi = version == 2 ? le32(p + 40) : 0xFFFFFFFFu;
+    }
+    for (i = 0; i < rm_page_count; i++) {
+        unsigned k;
+        for (k = rm_pages[i].first; k < rm_pages[i].first + rm_pages[i].count && k < rm_box_count; k++)
+            if (rm_boxes[k].target & RM_TILE) rm_pages[i].tiles++;
     }
     for (i = 0; i < rm_target_count; i++) {
         rm_names[i] = le32(d + 24 + rm_page_count * 16 + rm_box_count * bs + i * 4);
@@ -422,7 +439,7 @@ static void remap_prefetch(remap_page* p, int always) {
     if (p->prefetched && !always) return;
     p->prefetched = 1;
     for (k = 0; k < p->count; k++) {
-        unsigned t = rm_boxes[p->first + k].target;
+        unsigned t = RM_TARGET(&rm_boxes[p->first + k]);
         if (t >= rm_target_count) continue;
         if (rm_plat[t] < 0) {
             int id = rm_plat[t] = new_plat();
@@ -615,16 +632,75 @@ void ch360_cover_write(void) {
 
 /* A box's sprite page's id, given to the host the first time (its siblings read ahead then). */
 static int remap_target_id(remap_page* p, const remap_box* b) {
-    int id = b->target < rm_target_count ? rm_plat[b->target] : -1;
-    if (id < 0 && b->target < rm_target_count) {
-        id = rm_plat[b->target] = new_plat();
+    unsigned t = RM_TARGET(b);
+    int id = t < rm_target_count ? rm_plat[t] : -1;
+    if (id < 0 && t < rm_target_count) {
+        id = rm_plat[t] = new_plat();
         if (id >= 0) {
-            name_plat(id, rm_key(b->target), 0);
+            name_plat(id, rm_key(t), 0);
             remap_prefetch(p, 0);
         }
     }
     return id;
 }
+
+/* Two tiles cut from one page side by side: tools/cluster_console.py writes a cut's edge as the same float in both
+ * boxes, and the other edges of a row (a column) of tiles are the same too. Another sprite's tiles overlapping these
+ * (sprite rectangles overlap on the atlases) don't join them. */
+#define RM_ABUTS(a, b) ((((a)->u1 == (b)->u0 || (a)->u0 == (b)->u1) && (a)->v0 == (b)->v0 && (a)->v1 == (b)->v1) || \
+                        (((a)->v1 == (b)->v0 || (a)->v0 == (b)->v1) && (a)->u0 == (b)->u0 && (a)->u1 == (b)->u1))
+
+/* The tiles of p that together hold the uv box (u0, v0)-(u1, v1): their box numbers (at most max) in out, or 0 if
+ * no page's tiles do (none, or a gap: the tiles of one page found must fill the rectangle they span). */
+static unsigned remap_tiles(const remap_page* p, float u0, float v0, float u1, float v1, unsigned* out, unsigned max) {
+    unsigned cand[2 * REMAP_TILES_MAX], group[2 * REMAP_TILES_MAX], nc = 0, joined = 0, s, k, g, n;
+    if (p->tiles == 0) return 0;
+    for (k = 0; k < p->count; k++) {
+        unsigned bi = p->first + k;
+        const remap_box* b = &rm_boxes[bi];
+        if (!(b->target & RM_TILE)) continue;
+        /* overlapping the uv box (a box of no width: holding its line) */
+        if (u0 < u1 ? (b->u0 >= u1 || b->u1 <= u0) : (b->u0 > u0 || b->u1 < u0)) continue;
+        if (v0 < v1 ? (b->v0 >= v1 || b->v1 <= v0) : (b->v0 > v0 || b->v1 < v0)) continue;
+        if (nc == 2 * REMAP_TILES_MAX) return 0;
+        cand[nc++] = bi;
+    }
+    for (s = 0; s < nc; s++) {
+        float bu0, bv0, bu1, bv1;
+        double area = 0.0, span;
+        if (joined >> s & 1) continue;
+        /* s and the tiles joined to it edge to edge: one page's */
+        n = 0;
+        group[n++] = s;
+        joined |= 1u << s;
+        for (g = 0; g < n; g++)
+            for (k = 0; k < nc; k++)
+                if (!(joined >> k & 1) && RM_ABUTS(&rm_boxes[cand[group[g]]], &rm_boxes[cand[k]])) {
+                    joined |= 1u << k;
+                    group[n++] = k;
+                }
+        bu0 = bv0 = 3.0e38f;
+        bu1 = bv1 = -3.0e38f;
+        for (g = 0; g < n; g++) {
+            const remap_box* b = &rm_boxes[cand[group[g]]];
+            if (b->u0 < bu0) bu0 = b->u0;
+            if (b->v0 < bv0) bv0 = b->v0;
+            if (b->u1 > bu1) bu1 = b->u1;
+            if (b->v1 > bv1) bv1 = b->v1;
+            area += (double)(b->u1 - b->u0) * (double)(b->v1 - b->v0);
+        }
+        if (n > max || u0 < bu0 || u1 > bu1 || v0 < bv0 || v1 > bv1) continue;
+        span = (double)(bu1 - bu0) * (double)(bv1 - bv0);
+        if (area < span * 0.99999 || area > span * 1.00001) continue;
+        for (g = 0; g < n; g++) out[g] = cand[group[g]];
+        return n;
+    }
+    return 0;
+}
+
+/* remap_lookup's answer for an item its sprite's tiles hold together: drawn as one item per tile (remap_split). */
+static const remap_box rm_tiled = { 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0, 0xFFFFFFFFu, 0xFFFFFFFFu };
+static void remap_split(remap_page* p, unsigned idx);
 
 /* CH360_TRACE_MISSES=n (the PC host): the first n items whose uv box no sprite box holds, logged. */
 int rm_trace_misses;
@@ -658,6 +734,8 @@ static const remap_box* remap_lookup(remap_page* p, ch360_item* it, float u0, fl
     int bi = remap_find(p, u0, v0, u1, v1), id;
     const remap_box* b;
     if (bi < 0) {
+        unsigned tiles[REMAP_TILES_MAX];
+        if (remap_tiles(p, u0, v0, u1, v1, tiles, REMAP_TILES_MAX) > 0) return &rm_tiled;
         rm_misses++;
         if (rm_trace_misses > 0 && it->texture >= 0 && (unsigned)it->texture < plat_names_cap && plat_names[it->texture] != NULL) {
             char line[512];
@@ -710,6 +788,10 @@ static void remap_item(ch360_item* it) {
     }
     b = remap_lookup(p, it, u0, v0, u1, v1, &draw_verts[it->first].u, it->count, (unsigned)(sizeof(ch360_vertex) / sizeof(float)));
     if (b == NULL) return;
+    if (b == &rm_tiled) {
+        remap_split(p, (unsigned)(it - draw_items));
+        return;
+    }
     for (k = 0; k < it->count; k++) {
         v[k].u = v[k].u * b->su + b->ou;
         v[k].v = v[k].v * b->sv + b->ov;
@@ -727,6 +809,7 @@ unsigned ch360_remap_counts(unsigned* boxes, unsigned* targets) {
 }
 
 static void draw_item_done(ch360_item* it) {
+    unsigned idx = (unsigned)(it - draw_items);
     it->count = draw_vert_count - it->first;
     if (it->count == 0) {
         draw_item_count--; /* clipped away */
@@ -745,7 +828,8 @@ static void draw_item_done(ch360_item* it) {
             return;
         }
     }
-    remap_item(it);
+    remap_item(it);   /* (a tiled sprite: items added after it, draw_items maybe moved) */
+    it = &draw_items[idx];
     draw_item_box(it);
     draw_views[draw_view_count - 1].items++;
 }
@@ -793,6 +877,150 @@ static int draw_clip_edge(const draw_corner_f* in, int n, draw_corner_f* out, in
     return m;
 }
 
+/* draw_clip_edge in uv (axis 0: u, 1: v), for a sprite's tiles: keeps the side where side * (coordinate - at) >= 0. A
+ * crossing is computed from the edge's end with the lower coordinate, whichever way the polygon runs, and lands exactly
+ * on the cut: the next tile's polygon, and the mesh's next triangle, get the very same corners there (no seam, no
+ * pixel drawn twice). */
+static int draw_clip_uv(const draw_corner_f* in, int n, draw_corner_f* out, int axis, float at, float side) {
+    int i, m = 0;
+    for (i = 0; i < n; i++) {
+        const draw_corner_f* a = &in[i];
+        const draw_corner_f* b = &in[(i + 1) % n];
+        float ca = axis ? a->v : a->u, cb = axis ? b->v : b->u;
+        int ina = side * (ca - at) >= 0.0f, inb = side * (cb - at) >= 0.0f;
+        if (ina) out[m++] = *a;
+        if (ina != inb) {
+            const draw_corner_f* lo = ca < cb ? a : b;
+            const draw_corner_f* hi = ca < cb ? b : a;
+            float clo = ca < cb ? ca : cb, chi = ca < cb ? cb : ca;
+            float t = (at - clo) / (chi - clo);
+            draw_corner_f* o = &out[m++];
+            int k;
+            o->x = lo->x + (hi->x - lo->x) * t;
+            o->y = lo->y + (hi->y - lo->y) * t;
+            o->u = lo->u + (hi->u - lo->u) * t;
+            o->v = lo->v + (hi->v - lo->v) * t;
+            if (axis) o->v = at;
+            else o->u = at;
+            for (k = 0; k < 4; k++) o->c[k] = lo->c[k] + (hi->c[k] - lo->c[k]) * t;
+        }
+    }
+    return m;
+}
+
+static ch360_vertex* split_src;
+static unsigned split_src_cap;
+static unsigned rm_split_items;
+
+/* Item idx (the last item, its vertices the last in draw_verts, its uvs still the atlas page's) spans the tiles of a
+ * sprite cut into tiles: drawn as one item per tile, each with that tile's texture and its triangles clipped to the
+ * part of the sprite that tile owns, its uvs through that tile's box. Left on the atlas page if no tile takes any. */
+static void remap_split(remap_page* p, unsigned idx) {
+    ch360_item base = draw_items[idx];
+    unsigned tiles[REMAP_TILES_MAX], nt, t, k, made = 0, n = base.count;
+    float u0, v0, u1, v1;
+    if (n < 3 || base.first + n != draw_vert_count) return;
+    u0 = u1 = draw_verts[base.first].u;
+    v0 = v1 = draw_verts[base.first].v;
+    for (k = 1; k < n; k++) {
+        const ch360_vertex* s = &draw_verts[base.first + k];
+        if (s->u < u0) u0 = s->u;
+        if (s->u > u1) u1 = s->u;
+        if (s->v < v0) v0 = s->v;
+        if (s->v > v1) v1 = s->v;
+    }
+    nt = remap_tiles(p, u0, v0, u1, v1, tiles, REMAP_TILES_MAX);
+    if (nt == 0 || !draw_grow((void**)&split_src, &split_src_cap, n, sizeof(ch360_vertex))) {
+        rm_misses++;
+        return;
+    }
+    memcpy(split_src, draw_verts + base.first, n * sizeof(ch360_vertex));
+    draw_vert_count = base.first;
+    for (t = 0; t < nt; t++) {
+        const remap_box* b = &rm_boxes[tiles[t]];
+        unsigned first = draw_vert_count;
+        int id;
+        ch360_item* o;
+        /* a clipped triangle is at most a heptagon: five triangles */
+        if (!draw_grow((void**)&draw_verts, &draw_vert_cap, draw_vert_count + n / 3 * 15, sizeof(ch360_vertex))) break;
+        for (k = 0; k + 2 < n; k += 3) {
+            const ch360_vertex* s = &split_src[k];
+            draw_corner_f poly[2][10];
+            int j, m, q;
+            float tu0 = s[0].u, tu1 = s[0].u, tv0 = s[0].v, tv1 = s[0].v;
+            for (j = 1; j < 3; j++) {
+                if (s[j].u < tu0) tu0 = s[j].u;
+                if (s[j].u > tu1) tu1 = s[j].u;
+                if (s[j].v < tv0) tv0 = s[j].v;
+                if (s[j].v > tv1) tv1 = s[j].v;
+            }
+            if (tu1 < b->u0 || tu0 > b->u1 || tv1 < b->v0 || tv0 > b->v1) continue;
+            for (j = 0; j < 3; j++) {
+                draw_corner_f* c = &poly[1][j];
+                c->x = s[j].x;
+                c->y = s[j].y;
+                c->u = s[j].u;
+                c->v = s[j].v;
+                for (q = 0; q < 4; q++) c->c[q] = s[j].color[q];
+            }
+            m = draw_clip_uv(poly[1], 3, poly[0], 0, b->u0, 1.0f);
+            m = draw_clip_uv(poly[0], m, poly[1], 0, b->u1, -1.0f);
+            m = draw_clip_uv(poly[1], m, poly[0], 1, b->v0, 1.0f);
+            m = draw_clip_uv(poly[0], m, poly[1], 1, b->v1, -1.0f);
+            for (j = 1; j + 1 < m; j++) {
+                const draw_corner_f* tri3[3];
+                tri3[0] = &poly[1][0];
+                tri3[1] = &poly[1][j];
+                tri3[2] = &poly[1][j + 1];
+                for (q = 0; q < 3; q++) {
+                    ch360_vertex* out = &draw_verts[draw_vert_count++];
+                    int c;
+                    out->x = tri3[q]->x;
+                    out->y = tri3[q]->y;
+                    out->u = tri3[q]->u * b->su + b->ou;
+                    out->v = tri3[q]->v * b->sv + b->ov;
+                    for (c = 0; c < 4; c++) out->color[c] = (U8)(tri3[q]->c[c] + 0.5f);
+                    memcpy(out->blend, s[0].blend, 4);
+                }
+            }
+        }
+        if (draw_vert_count == first) continue;
+        id = remap_target_id(p, b);
+        if (id < 0 || (made > 0 && !draw_grow((void**)&draw_items, &draw_item_cap, draw_item_count + 1, sizeof(ch360_item)))) {
+            draw_vert_count = first;
+            continue;
+        }
+        o = made > 0 ? &draw_items[draw_item_count++] : &draw_items[idx];
+        *o = base;
+        o->first = first;
+        o->count = draw_vert_count - first;
+        o->texture = id;
+        if (base.mode == 10 || base.mode == 35) { /* their taps' offsets are in the page's uvs */
+            o->params[8] = base.params[8] * b->su;
+            o->params[9] = base.params[9] * b->sv;
+        }
+        draw_item_box(o);
+        if (made > 0) draw_views[draw_view_count - 1].items++;
+        made++;
+    }
+    if (made == 0) {   /* none: the item as it was, on the atlas page */
+        if (draw_grow((void**)&draw_verts, &draw_vert_cap, base.first + n, sizeof(ch360_vertex))) {
+            memcpy(draw_verts + base.first, split_src, n * sizeof(ch360_vertex));
+            draw_vert_count = base.first + n;
+        } else {
+            draw_vert_count = base.first;
+            draw_items[idx].count = 0;
+        }
+        rm_misses++;
+        return;
+    }
+    rm_split_items += made;
+}
+
+unsigned ch360_remap_split_items(void) {
+    return rm_split_items;
+}
+
 /* An item's arrays as words in native order: its positions (then, mapped, the
  * screen's), then its uvs (then the sprite page's). */
 static U32* draw_words;
@@ -814,6 +1042,7 @@ static void draw_item_unclipped(ch360_item* it, const U8* tri, U32 ntri, const U
     U32 *sp, *su, *o, i, bw;
     float *fp, *fu, x0, y0, x1, y1;
     remap_page* p;
+    int tiled = 0;
     /* the triangles index the vertices only: uvs and colours past them are never drawn */
     if (nuv > npos) nuv = npos;
     if (ncol > npos) ncol = npos;
@@ -865,7 +1094,8 @@ static void draw_item_unclipped(ch360_item* it, const U8* tri, U32 ntri, const U
             if (v > v1) v1 = v;
         }
         b = remap_lookup(p, it, u0, v0, u1, v1, fu, nuv, 2);
-        if (b != NULL)
+        tiled = b == &rm_tiled;   /* its tiles' items made from the list below, in the page's uvs */
+        if (b != NULL && !tiled)
             for (i = 0; i < nuv; i++) {
                 fu[2 * i] = fu[2 * i] * b->su + b->ou;
                 fu[2 * i + 1] = fu[2 * i + 1] * b->sv + b->ov;
@@ -932,6 +1162,7 @@ static void draw_item_unclipped(ch360_item* it, const U8* tri, U32 ntri, const U
     it->x1 = x1;
     it->y1 = y1;
     draw_views[draw_view_count - 1].items++;
+    if (tiled) remap_split(p, (unsigned)(it - draw_items));
 }
 
 void i5_ch3609_drawX5Fitem(wasmModuleInstance* inst, U32 args) {
@@ -989,7 +1220,7 @@ void i5_ch3609_drawX5Fitem(wasmModuleInstance* inst, U32 args) {
     if (ch360_cover_path != NULL) cover_mesh(it, tri, ntri, uv, nuv < npos ? nuv : npos);
     if (!clipped) {
         draw_item_unclipped(it, tri, ntri, pos, npos, uv, nuv, col, ncol, affine ? m : NULL, blend);
-        if (draw_item_count > kept_from) tween_item(draw_item_count - 1, key, affine, m[2], m[5]);
+        if (draw_item_count > kept_from) tween_items(kept_from, key, affine, m[2], m[5]);
         draw_build_ms += draw_now_ms() - t0;
         return;
     } else {
@@ -1035,7 +1266,7 @@ void i5_ch3609_drawX5Fitem(wasmModuleInstance* inst, U32 args) {
         }
     }
     draw_item_done(it);
-    if (draw_item_count > kept_from) tween_item(draw_item_count - 1, key, affine, m[2], m[5]);
+    if (draw_item_count > kept_from) tween_items(kept_from, key, affine, m[2], m[5]);
     draw_build_ms += draw_now_ms() - t0;
 }
 
@@ -1083,6 +1314,17 @@ static void tween_item(unsigned idx, U32 key, int affine, float b0, float b1) {
     }
     draw_shift[2 * idx] = dx;
     draw_shift[2 * idx + 1] = dy;
+}
+
+/* The items kept from one draw (from on; more than one: a sprite drawn as its tiles') move as one. */
+static void tween_items(unsigned from, U32 key, int affine, float b0, float b1) {
+    unsigned last = draw_item_count - 1, i;
+    tween_item(last, key, affine, b0, b1);
+    if (draw_shift_cap <= last) return;
+    for (i = from; i < last; i++) {
+        draw_shift[2 * i] = draw_shift[2 * last];
+        draw_shift[2 * i + 1] = draw_shift[2 * last + 1];
+    }
 }
 
 /* ConsoleHost: this frame is the loading screen (0 if not; else its kind, cycle and place in it: ch360_frame.loading). */
@@ -2074,7 +2316,24 @@ void i5_ch36013_textureX5Fahead(wasmModuleInstance* inst, U32 id, F32 u0, F32 v0
     if (bi >= 0) {
         int t = remap_target_id(&rm_pages[page], &rm_boxes[bi]);
         if (t >= 0) ch360_plat_texture_prefetch(t, 1);
+    } else {   /* a sprite cut into tiles: the tiles it spans */
+        unsigned tiles[REMAP_TILES_MAX], nt = remap_tiles(&rm_pages[page], u0, v0, u1, v1, tiles, REMAP_TILES_MAX), k;
+        for (k = 0; k < nt; k++) {
+            int t = remap_target_id(&rm_pages[page], &rm_boxes[tiles[k]]);
+            if (t >= 0) ch360_plat_texture_prefetch(t, 1);
+        }
     }
+}
+
+/* The sprite page of box b guessed (texture_guess), named the first time without its siblings. */
+static void texture_guess_box(const remap_box* b) {
+    unsigned tg = RM_TARGET(b);
+    int t = tg < rm_target_count ? rm_plat[tg] : -1;
+    if (t < 0 && tg < rm_target_count) {
+        t = rm_plat[tg] = new_plat();
+        if (t >= 0) name_plat(t, rm_key(tg), 0);
+    }
+    if (t >= 0) ch360_plat_texture_guess(t);
 }
 
 /* A level's sprite (RenderList.FillAhead, under the hourglass): the stored bytes of the page holding its uv box kept
@@ -2092,13 +2351,10 @@ void i5_ch36013_textureX5Fguess(wasmModuleInstance* inst, U32 id, F32 u0, F32 v0
     }
     bi = remap_find(&rm_pages[page], u0, v0, u1, v1);
     if (bi >= 0) {
-        const remap_box* b = &rm_boxes[bi];
-        int t = b->target < rm_target_count ? rm_plat[b->target] : -1;
-        if (t < 0 && b->target < rm_target_count) {
-            t = rm_plat[b->target] = new_plat();
-            if (t >= 0) name_plat(t, rm_key(b->target), 0);
-        }
-        if (t >= 0) ch360_plat_texture_guess(t);
+        texture_guess_box(&rm_boxes[bi]);
+    } else {   /* a sprite cut into tiles: the tiles it spans */
+        unsigned tiles[REMAP_TILES_MAX], nt = remap_tiles(&rm_pages[page], u0, v0, u1, v1, tiles, REMAP_TILES_MAX), k;
+        for (k = 0; k < nt; k++) texture_guess_box(&rm_boxes[tiles[k]]);
     }
 }
 
