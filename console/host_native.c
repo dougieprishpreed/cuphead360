@@ -213,6 +213,12 @@ void ch360_plat_host_stats(unsigned* out, int n) {
     frames_seen = frame_no;
 }
 
+/* CH360_HOST_LANGUAGE=<language>.<country>: a console's (5.31: Spanish, Spain) */
+void ch360_plat_language(int* language, int* country) {
+    const char* v = getenv("CH360_HOST_LANGUAGE");
+    if (v != NULL) sscanf(v, "%d.%d", language, country);
+}
+
 int ch360_plat_pad(int index, ch360_pad* out) {
     (void)out;
     return index == 0; /* one connected pad, idle (the bot drives input when given) */

@@ -428,6 +428,8 @@ internal static class Program
         ["System.Void System.Xml.Serialization.XmlSerializer::.ctor(System.Type)"] = "XmlSerializerFor",
         ["System.Void System.Xml.Serialization.XmlSerializer::Serialize(System.IO.TextWriter,System.Object)"] = "XmlSerialize",
         ["System.Void System.IO.StreamWriter::.ctor(System.String)"] = "FileWriter",
+        // A new save's language: the game asks the system's culture (the enum it returns is an int32 to IL).
+        ["Localization/Languages DetectLanguage::GetDefaultLanguage()"] = "DefaultLanguage",
     };
 
     static int ReplaceCalls(List<AssemblyDefinition> assemblies, AssemblyDefinition engine)

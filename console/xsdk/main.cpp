@@ -38,6 +38,7 @@
 #include <xsdk/kernel.h>
 #include <xsdk/log.h>
 #include <xsdk/present.h>
+#include <xsdk/system.h>
 #include <xsdk/thread.h>
 
 #include "../ch360_host.h"
@@ -4532,6 +4533,11 @@ extern "C" void __wrap_xsdk_gpu_free(volatile uint32_t* memory) {
 // ------------------------------------------------------------ the platform layer
 
 // The host's tallies since the last call, for the player's per-scene summaries (u32s: counts, ms x 100, fill x 100).
+extern "C" void ch360_plat_language(int* language, int* country) {
+    *language = (int)xsdk_system_language();
+    *country = (int)xsdk_system_country();
+}
+
 extern "C" void ch360_plat_host_stats(unsigned* out, int n) {
     if (!g_renderer || n <= 0) return;
     GpuLock lock;

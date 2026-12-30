@@ -65,6 +65,31 @@ namespace Cuphead360.Engine
         /// </summary>
         public static void GameCollect() { }
 
+        /// <summary>
+        /// DetectLanguage.GetDefaultLanguage: the language a new save starts in (until Options, Language sets one). The
+        /// game asks the system's culture, and there is none here: every console started in English. The host gives the
+        /// console's own as CH360_LANGUAGE=language.country, by XGetLanguage's and XamGetLocaleEx's numbers; the
+        /// result is the game's Localization.Languages. Spanish follows the game's rule: Spain's for Spain, else Latin America's.
+        /// </summary>
+        public static int DefaultLanguage()
+        {
+            const int English = 0, French = 1, Italian = 2, German = 3, SpanishSpain = 4, SpanishAmerica = 5, Korean = 6,
+                      Russian = 7, Polish = 8, PortugueseBrazil = 9, Japanese = 10, SimplifiedChinese = 11;
+            const int Spain = 31;
+            string[] v = (Environment.GetEnvironmentVariable("CH360_LANGUAGE") ?? "").Split('.');
+            int.TryParse(v[0], out int language);
+            int country = 0;
+            if (v.Length > 1) int.TryParse(v[1], out country);
+            int result = language switch
+            {
+                2 => Japanese, 3 => German, 4 => French, 5 => country == Spain ? SpanishSpain : SpanishAmerica,
+                6 => Italian, 7 => Korean, 8 or 10 or 17 => SimplifiedChinese, 9 => PortugueseBrazil,
+                11 => Polish, 12 => Russian, _ => English,
+            };
+            Log.Line($"LANGUAGE the console's is {language} (country {country}): a new save starts in the game's language {result}");
+            return result;
+        }
+
         // ---- the game's save (PlayerData.Save: at every death, win and map event) ----
         // On the console a death's frame took 150-270 ms (the forty-first run: update 80-140 of it): the save builds
         // an XmlSerializer for Dialoguer's variables each time (the type's mapping worked out by reflection, 43

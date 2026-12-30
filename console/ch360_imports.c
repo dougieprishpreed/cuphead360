@@ -2569,13 +2569,20 @@ int ch360_prepare(const char* root_dir, int argc, const char* const* argv, unsig
      * frame (which the level hold covers); loads read 18% more objects. The
      * heap census (2026-11-09) had 24-29 MB of file bytes and index and 7.5-8.5
      * MB of blocks on the map, of a 64-76 MB heap. */
-    static const char* const env[9] = { "DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1", "DOTNET_gcServer=0", "DOTNET_GCConserveMemory=0",
+    static char language[32];   /* the console's language and country, for a new save's (Platform.DefaultLanguage) */
+    static const char* const env[10] = { "DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1", "DOTNET_gcServer=0", "DOTNET_GCConserveMemory=0",
                                         "CH360_TREE_BUDGET_MB=4", "DOTNET_GCgen0size=100000", "DOTNET_GCLOHCompact=1",
                                         "CH360_WHOLE_FILE_KB=0", "CH360_BLOCK_BUDGET_MB=4",
-                                        "CH360_PROFILE=1" };   /* the last: 0 in a quiet run, 2 in a profile run */
+                                        "CH360_PROFILE=1",   /* 0 in a quiet run, 2 in a profile run */
+                                        language };
     srt_config cfg;
     memset(&cfg, 0, sizeof(cfg));
     cfg.root_dir = root_dir;
+    {
+        int spoken = 0, country = 0;
+        ch360_plat_language(&spoken, &country);
+        snprintf(language, sizeof(language), "CH360_LANGUAGE=%d.%d", spoken, country);
+    }
     snprintf(learn_root, sizeof(learn_root), "%s", root_dir ? root_dir : ".");
     ch360_ogg_root(root_dir);
     cfg.argc = argc;
@@ -2583,7 +2590,7 @@ int ch360_prepare(const char* root_dir, int argc, const char* const* argv, unsig
     cfg.envc = (int)(sizeof(env) / sizeof(env[0]));
     cfg.envp = env;
     if (ch360_quiet || ch360_verbose) {   /* (set after env: the twenty-ninth build set it before, and env won) */
-        static const char* list[9];
+        static const char* list[10];
         memcpy(list, env, sizeof(env));
         list[8] = ch360_quiet ? "CH360_PROFILE=0" : "CH360_PROFILE=2";
         cfg.envp = list;

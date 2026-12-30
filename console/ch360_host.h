@@ -47,6 +47,9 @@ int ch360_plat_frame_begin(void);
 void ch360_plat_host_stats(unsigned* out, int n);
 /* Fills *out for pad 0..3; 0 if it is not connected. */
 int ch360_plat_pad(int index, ch360_pad* out);
+
+/* The console's language and country, as XGetLanguage and XamGetLocaleEx number them (0: not known). */
+void ch360_plat_language(int* language, int* country);
 /* A vertex as the GPU reads it (24 bytes): position in screen pixels from
  * the bottom left, uv, the vertex colour and the item's blend colour, 8 bits
  * each by address (r g b a). The shaders take texel * colour * blend for
