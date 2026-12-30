@@ -253,11 +253,13 @@ namespace Cuphead360.Player
             float step = float.TryParse(stepArg[0], System.Globalization.NumberStyles.Float,
                 System.Globalization.CultureInfo.InvariantCulture, out var st) && st > 0 ? st : 1f / 60f;
             int stepFrom = stepArg.Length > 1 && int.TryParse(stepArg[1], out int sf) ? sf : 0;
+            // CH360_STEP=uneven[@frame]: the console's frames, 1/60 to 1/30, never two the same for long.
+            var uneven = stepArg[0] == "uneven" ? new System.Random(seed) : null;
             // CH360_HEAP_CENSUS_AT=<frame>: what the heap holds then (HeapCensus).
             int censusAt = int.TryParse(Environment.GetEnvironmentVariable("CH360_HEAP_CENSUS_AT"), out int ca) ? ca : -1;
             for (int f = 1; f <= frames && !Icalls.QuitRequested; f++)
             {
-                PlayerLoop.Frame(f >= stepFrom ? step : 1f / 60f);
+                PlayerLoop.Frame(f < stepFrom ? 1f / 60f : uneven != null ? (float)(1 + Math.Max(0, uneven.NextDouble() * 1.6 - 0.6)) / 60f : step);
                 if (f == censusAt) HeapCensus.Run(f);
                 if (dumpAt.Contains(f)) DumpState(f);
                 if (PlayerLoop.Profile && f % 600 == 0)

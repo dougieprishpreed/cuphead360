@@ -50,6 +50,18 @@ namespace Cuphead360.Player
 
         static float GetFloat(object o, string name) => Get(o, name) switch { float v => v, int i => i, _ => float.NaN };
 
+        /// <summary>A member, or with a leading # a component of the object's game object (#Collider2D, #Animator).</summary>
+        static object Part(object o, string name)
+        {
+            if (!name.StartsWith("#")) return Get(o, name);
+            if (o is GameObject g) o = g.transform;
+            if (o is not Component c) return null;
+            foreach (var each in c.GetComponents(typeof(Component)))
+                for (var k = each?.GetType(); k != null; k = k.BaseType)
+                    if (k.Name == name.Substring(1)) return each;
+            return null;
+        }
+
         /// <summary>TYPE.MEMBER[.MEMBER...] as text: a game type's static member, then members of what each holds
         /// (@TYPE: the first live object of that type, then its members; @TYPE alone: where it is; @TYPE~NAME: the live
         /// one on the game object NAME).</summary>
@@ -75,7 +87,7 @@ namespace Cuphead360.Player
                     for (var p = c.transform.parent; p != null; p = p.parent) at = p.gameObject.name + "/" + at;
                     return at + (c.gameObject.activeInHierarchy ? "" : " (inactive)");
                 }
-                for (int i = 1; i < parts.Length && v != null; i++) v = Get(v, parts[i]);
+                for (int i = 1; i < parts.Length && v != null; i++) v = Part(v, parts[i]);
                 return v?.ToString() ?? "null";
             }
             if (t == null || parts.Length < 2) return "(no type " + parts[0] + ")";
@@ -85,7 +97,7 @@ namespace Cuphead360.Player
             object o = m is FieldInfo fi && fi.IsStatic ? fi.GetValue(null)
                      : m is PropertyInfo pi && pi.GetMethod != null && pi.GetMethod.IsStatic ? pi.GetValue(null) : null;
             if (m == null) return "(no static " + parts[1] + ")";
-            for (int i = 2; i < parts.Length && o != null; i++) o = Get(o, parts[i]);
+            for (int i = 2; i < parts.Length && o != null; i++) o = Part(o, parts[i]);
             return o?.ToString() ?? "null";
         }
 

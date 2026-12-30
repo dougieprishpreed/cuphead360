@@ -82,9 +82,29 @@ namespace Cuphead360.Player
 
         string botScene;
 
+        // CH360_WATCH="N:PATH;PATH..." (tests): each path as show takes it, logged every N frames in which one changed.
+        static readonly string watchSpec = Environment.GetEnvironmentVariable("CH360_WATCH");
+        string[] watchPaths;
+        string watchLast;
+        int watchEvery = 1;
+        void Watch()
+        {
+            if (watchPaths == null)
+            {
+                int c = watchSpec.IndexOf(':');
+                watchEvery = Math.Max(1, I(watchSpec.Substring(0, c)));
+                watchPaths = watchSpec.Substring(c + 1).Split(';');
+            }
+            if (frame % watchEvery != 0) return;
+            string now = string.Join(" | ", Array.ConvertAll(watchPaths, Show));
+            if (now != watchLast) Console.WriteLine($"WATCH {frame}: {now}");
+            watchLast = now;
+        }
+
         public InputFrame Step(int fr)
         {
             frame = fr;
+            if (watchSpec != null) Watch();
             frameLive.Clear();   // the last step's objects: kept, they held destroyed scenes in heap dumps
             // A new scene: the level the bot tracked and the positions it kept go (they held the level left, and with it
             // its prefabs and their converted files, in the PC's heap dumps: a test's leak, not the game's).
@@ -170,6 +190,24 @@ namespace Cuphead360.Player
                             if ((here - lastMoved).magnitude > 0.01f) { lastMoved = here; stillSince = t; }
                             if (t - stillSince > 150 && d.magnitude > radius + 1f && (t - stillSince) % 45 < 6) p.Buttons |= PadButton.A;
                             return f;
+                        }
+                    case "warp":   // warp TYPE [DX DY]: a level's player to the interaction point of the first live TYPE (a door), offset
+                        {
+                            Component to = null, who = null;
+                            foreach (var o in Objects.Live())
+                                if (o is NBehaviour b && b.GameObject != null && b.GameObject.ActiveInHierarchy)
+                                {
+                                    string n = b.Managed.GetType().Name;
+                                    if (to == null && n == s[1]) to = b.Managed as Component;
+                                    if (who == null && n == "LevelPlayerController") who = b.Managed as Component;
+                                }
+                            if (to == null || who == null) { Next("SYNTHETIC: no " + (to == null ? s[1] : "player")); continue; }
+                            var at = to.transform.position;
+                            if (to.GetType().GetField("interactionPoint")?.GetValue(to) is Vector2 ip) at += new Vector3(ip.x, ip.y, 0);
+                            if (s.Length > 3) at += new Vector3(F(s[2]), F(s[3]), 0);
+                            who.transform.position = at;
+                            Next($"SYNTHETIC: the player put at ({at.x:0},{at.y:0})");
+                            continue;
                         }
                     case "invincible":
                         {
