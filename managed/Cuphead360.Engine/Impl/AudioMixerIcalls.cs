@@ -26,6 +26,10 @@ namespace Cuphead360.Engine
         public bool Unscaled;
         public Dictionary<int, float> Overrides = new Dictionary<int, float>();
 
+        /// <summary>Counts every change of the values but a transition's own course (Moving).</summary>
+        public int Version;
+        public bool Moving => Length > 0f && Now < Start + Length;
+
         float Now => Unscaled ? Clock.UnscaledTime : Clock.Time;
 
         public float Value(int i) => Overrides.TryGetValue(i, out var o) ? o : Blended(i);
@@ -41,7 +45,7 @@ namespace Cuphead360.Engine
         {
             var cur = new float[target.Length];
             for (int i = 0; i < cur.Length; i++) cur[i] = Blended(i);
-            From = cur; To = target; Start = Now; Length = time;
+            From = cur; To = target; Start = Now; Length = time; Version++;
         }
     }
 
@@ -132,7 +136,8 @@ namespace Cuphead360.Engine
         {
             var st = Mixer(self);
             if (st == null || @name == null || !st.Exposed.TryGetValue(Crc32(@name), out int i)) return false;
-            st.Overrides[i] = @value;
+            if (st.Overrides.TryGetValue(i, out float was) && was == @value) return true;
+            st.Overrides[i] = @value; st.Version++;
             return true;
         }
 
@@ -140,7 +145,7 @@ namespace Cuphead360.Engine
         {
             var st = Mixer(self);
             if (st == null || @name == null || !st.Exposed.TryGetValue(Crc32(@name), out int i)) return false;
-            st.Overrides.Remove(i);
+            if (st.Overrides.Remove(i)) st.Version++;
             return true;
         }
 

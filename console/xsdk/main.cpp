@@ -4462,6 +4462,7 @@ void* audio_thread(void*) {
             nanosleep(&ts, NULL);
             continue;
         }
+        ch360_mix_flush();   // the game's last mix through its effects
         memset(out, 0, XSDK_AUDIO_FRAME_FLOATS * sizeof(float));
         float* left = out + XSDK_AUDIO_FRONT_LEFT * XSDK_AUDIO_FRAME_SAMPLES;
         float* right = out + XSDK_AUDIO_FRONT_RIGHT * XSDK_AUDIO_FRAME_SAMPLES;
@@ -5626,7 +5627,7 @@ int main() {
         pthread_attr_t aattr;
         pthread_attr_init(&aattr);
         pthread_attr_setstacksize(&aattr, 512 * 1024);
-        pthread_create(&ath, &aattr, audio_thread, NULL);
+        ch360_mix_later = pthread_create(&ath, &aattr, audio_thread, NULL) == 0;
         pthread_attr_destroy(&aattr);
     } else {
         logf("no audio output");

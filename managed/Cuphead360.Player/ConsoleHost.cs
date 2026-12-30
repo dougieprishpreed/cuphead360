@@ -86,7 +86,9 @@ namespace Cuphead360.Player
         static extern int MixBegin(int frames);
         [DllImport("ch360", EntryPoint = "mix_voice"), WasmImportLinkage]
         static extern int MixVoice(int key, int kind, int id, int start, int frames, int loop, int total, int channels, int f0, float t, int istep, float fstep,
-                                   float gl, float gr, int* result);
+                                   float gl, float gr, int bus, int* result);
+        [DllImport("ch360", EntryPoint = "mix_fx"), WasmImportLinkage]
+        static extern void MixFx(int* topology, int n, float* values, int count);
         [DllImport("ch360", EntryPoint = "mix_end"), WasmImportLinkage]
         static extern void MixEnd(int frames);
 
@@ -106,11 +108,11 @@ namespace Cuphead360.Player
             public int Begin(int frames) => MixBegin(frames);
 
             public bool Voice(int key, int kind, int id, int start, int frames, bool loop, long total, int channels, long f0, float t, long istep, float fstep,
-                              float gl, float gr, out int stepped, out bool wrapped, out long wrapF0, out float wrapT)
+                              float gl, float gr, int bus, out int stepped, out bool wrapped, out long wrapF0, out float wrapT)
             {
                 int* r = stackalloc int[6];
                 bool ended = MixVoice(key, kind, id, start, frames, loop ? 1 : 0, (int)Math.Min(total, int.MaxValue), channels, (int)f0, t, (int)istep, fstep,
-                                      gl, gr, r) != 0;
+                                      gl, gr, bus, r) != 0;
                 stepped = r[2];
                 wrapped = r[3] != 0;
                 wrapF0 = (uint)r[4];
@@ -119,6 +121,11 @@ namespace Cuphead360.Player
             }
 
             public void End(int frames) => MixEnd(frames);
+
+            public void Effects(int[] topology, float[] values)
+            {
+                fixed (int* t = topology) fixed (float* v = values) MixFx(t, topology?.Length ?? 0, v, values.Length);
+            }
         }
 
         /// <summary>

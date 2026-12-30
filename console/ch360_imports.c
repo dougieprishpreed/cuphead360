@@ -2278,7 +2278,7 @@ void i5_ch36016_textureX5Fprefetch(wasmModuleInstance* inst, U32 id) {
 /* The mixed frames the host's output still has to play (-1: none that plays in real time). */
 U32 i5_ch36012_audioX5Fqueued(wasmModuleInstance* inst) {
     (void)inst;
-    return (U32)ch360_plat_audio_queued();
+    return (U32)ch360_mix_queued();
 }
 
 /* The textures the last frame waited for (ConsoleHost's level hold ends at none). */

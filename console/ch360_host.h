@@ -210,6 +210,11 @@ void ch360_audio_memory(unsigned out[7]);
  * mixed on for frames more, straight to ch360_plat_audio_native; the frames, or 0 (the game is mixing,
  * or nothing plays). */
 int ch360_mix_extend(int frames);
+/* The mixer's effects on the audio thread: with ch360_mix_later set, mix_end leaves them to ch360_mix_flush. */
+extern int ch360_mix_later;
+void ch360_mix_flush(void);
+/* ch360_plat_audio_queued and the block whose effects are still to run. */
+int ch360_mix_queued(void);
 /* All the frames ch360_mix_extend has mixed on. */
 unsigned long long ch360_mix_carried(void);
 /* Staged names (tools/stage_console.py): on the console, converted textures

@@ -169,7 +169,9 @@ namespace Cuphead360.Engine
             /// at (wrapF0, wrapT). A voice the host carried on is given as wrapped at where it got to.
             /// </summary>
             bool Voice(int key, int kind, int id, int start, int frames, bool loop, long total, int channels, long f0, float t, long istep, float fstep,
-                       float gl, float gr, out int stepped, out bool wrapped, out long wrapF0, out float wrapT);
+                       float gl, float gr, int bus, out int stepped, out bool wrapped, out long wrapF0, out float wrapT);
+            /// <summary>The mixer's buses and effects (null: as they were) and their values now (MixerEffects).</summary>
+            void Effects(int[] topology, float[] values);
             /// <summary>The block to the output.</summary>
             void End(int frames);
         }
@@ -522,7 +524,7 @@ namespace Cuphead360.Engine
 
         // ------------------------------------------------------------ mixer groups
 
-        sealed class GroupInfo { public MixerState Mixer; public int[] Volumes, Pitches; public bool Muted; }
+        sealed class GroupInfo { public MixerState Mixer; public int[] Volumes, Pitches; public bool Muted; public int Bus = -1, Near; }
         static readonly Dictionary<AudioMixerGroup, GroupInfo> groups = new Dictionary<AudioMixerGroup, GroupInfo>();
 
         static GroupInfo Info(AudioMixerGroup g)
@@ -549,6 +551,11 @@ namespace Cuphead360.Engine
                 i = (int)Tree.Int(list[i], "parentConstantIndex");
             }
             gi.Mixer = Icalls.Mixer(mixer); gi.Volumes = vols.ToArray(); gi.Pitches = pitches.ToArray();
+            if (HostMixer != null && mixEffects)
+            {
+                if (effects == null || effects.Mixer != gi.Mixer) effects = new MixerEffects(gi.Mixer, mc);   // the game has one mixer
+                effects.Place(idx, out gi.Bus, out gi.Near);
+            }
             return gi;
         }
 
@@ -562,6 +569,25 @@ namespace Cuphead360.Engine
             foreach (int i in gi.Volumes) db += gi.Mixer.Value(i);
             gain = db <= -80f ? 0f : (float)Math.Pow(10.0, db / 20.0);
             foreach (int i in gi.Pitches) { float p = gi.Mixer.Value(i); if (p > 0f) pitch *= p; }
+        }
+
+        // The game's mixer's effects, in the host's mixer (ch360_fx.h); CH360_MIX_FX=0 leaves them out, a check. The mix
+        // done here (the PC checks without a host) has only the groups' volumes.
+        static readonly bool mixEffects = Environment.GetEnvironmentVariable("CH360_MIX_FX") != "0";
+        static MixerEffects effects;
+
+        /// <summary>
+        /// A voice's gain into its bus, the nearest group with effects above it: the volumes from its group to there.
+        /// GroupGain's covers the whole way up, and a voice silent by that one isn't mixed.
+        /// </summary>
+        static float BusGain(AudioMixerGroup g, float whole, out int bus)
+        {
+            var gi = Info(g);
+            bus = gi?.Bus ?? -1;
+            if (bus < 0 || whole <= 0f) return whole;
+            float db = 0f;
+            for (int i = 0; i < gi.Near; i++) db += gi.Mixer.Value(gi.Volumes[i]);
+            return db <= -80f ? 0f : (float)Math.Pow(10.0, db / 20.0);
         }
 
         // ------------------------------------------------------------ mixing
@@ -654,7 +680,7 @@ namespace Cuphead360.Engine
         sealed class Plan
         {
             public Voice V;
-            public int Kind, Id, Start, Channels;
+            public int Kind, Id, Start, Channels, Bus;
             public bool Loop, Ended;
             public long Total, F0, IStep;
             public float T, FStep, Gl, Gr;
@@ -691,6 +717,7 @@ namespace Cuphead360.Engine
                     start = (int)d; v.Delay = 0;
                 }
                 GroupGain(s.Group, out float gain, out float gpitch);
+                gain = BusGain(s.Group, gain, out int bus);
                 gain *= s.Mute ? 0f : s.Volume * v.VolumeScale * (s.IgnoreListenerVolume ? 1f : ListenerVolume);
                 float pan = s.Pan;
                 if (listener != null && s.GameObject != null && (s.SpatialBlend > 0f || s.BlendCurve?.Count > 1)) Spatial(s, hearAt, right, ref gain, ref pan);
@@ -732,19 +759,20 @@ namespace Cuphead360.Engine
                 if (planned == plans.Count) plans.Add(new Plan());
                 var p = plans[planned++];
                 long f0 = (long)v.Frame, istep = (long)step;
-                p.V = v; p.Kind = kind; p.Id = id; p.Start = start; p.Channels = c.Channels; p.Loop = loop; p.Ended = false;
+                p.V = v; p.Kind = kind; p.Id = id; p.Start = start; p.Channels = c.Channels; p.Bus = bus; p.Loop = loop; p.Ended = false;
                 p.Total = c.Frames; p.F0 = f0; p.T = (float)(v.Frame - f0); p.IStep = istep; p.FStep = (float)(step - istep); p.Step = step;
                 p.Gl = gain * (pan > 0f ? 1f - pan : 1f); p.Gr = gain * (pan < 0f ? 1f + pan : 1f);
             }
             int carried = HostMixer.Begin(frames);
             try
             {
+                effects?.Update(HostMixer);
                 for (int i = 0; i < planned; i++)
                 {
                     var p = plans[i];
                     var v = p.V;
                     double basePos = v.Frame;
-                    p.Ended = HostMixer.Voice(v.Key, p.Kind, p.Id, p.Start, frames, p.Loop, p.Total, p.Channels, p.F0, p.T, p.IStep, p.FStep, p.Gl, p.Gr,
+                    p.Ended = HostMixer.Voice(v.Key, p.Kind, p.Id, p.Start, frames, p.Loop, p.Total, p.Channels, p.F0, p.T, p.IStep, p.FStep, p.Gl, p.Gr, p.Bus,
                                               out int stepped, out bool wrapped, out long wrapF0, out float wrapT);
                     if (wrapped) basePos = wrapF0 + (double)wrapT;
                     v.Frame = basePos + p.Step * stepped;

@@ -154,8 +154,29 @@ static void test_carry(void) {
     }
 }
 
+/* The console's audio thread running the mixer's effects (ch360_mix_flush): CH360_TEST_FX_THREAD=1, a thread that looks
+ * every millisecond. The WAV should be the same but for the last block. */
+#ifdef _WIN32
+#include <windows.h>
+static DWORD WINAPI fx_thread(void* p) {
+    (void)p;
+    for (;;) {
+        ch360_mix_flush();
+        Sleep(1);
+    }
+    return 0;
+}
+static void test_fx_thread(void) {
+    if (getenv("CH360_TEST_FX_THREAD") == NULL || ch360_mix_later) return;
+    ch360_mix_later = CreateThread(NULL, 0, fx_thread, NULL, 0, NULL) != NULL;
+}
+#else
+static void test_fx_thread(void) {}
+#endif
+
 int ch360_plat_frame_begin(void) {
     test_carry();
+    test_fx_thread();
     if (frame_ms > 0) {
         while ((clock() - frame_start) * 1000 / CLOCKS_PER_SEC < frame_ms) {
         }

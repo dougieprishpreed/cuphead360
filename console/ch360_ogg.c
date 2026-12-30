@@ -301,6 +301,7 @@ void ch360_ogg_root(const char* root_dir) {
     ogg_root = root_dir;
 }
 
+static U32 get_u32(const U8* p) { return (U32)p[0] | (U32)p[1] << 8 | (U32)p[2] << 16 | (U32)p[3] << 24; }
 static void put_u32(U8* p, U32 u) {
     p[0] = (U8)u;
     p[1] = (U8)(u >> 8);
@@ -947,6 +948,31 @@ static void pcm_finish_one(void) {
 static float mix_block[MIX_MAX_FRAMES * 2];
 static unsigned mix_frames;
 
+#ifdef __XSDK__   /* the console's build keeps to separate multiplies and adds, and compares by branches: not here */
+#pragma GCC push_options
+#pragma GCC optimize("fp-contract=fast", "finite-math-only", "no-signed-zeros", "no-trapping-math")
+#endif
+#include "ch360_fx.h"
+#ifdef __XSDK__
+#pragma GCC pop_options
+#endif
+
+/* A mixed block whose effects are still to run, its frames: the console's audio thread runs them (ch360_mix_flush, with
+ * ch360_mix_later set), 0.5-1 ms of each frame off the game's thread, which does them itself when it comes to the
+ * next mix first. The voices are in the buses (ch360_fx.h) until then; whoever holds the mixer may finish it. */
+static unsigned mix_pending;
+int ch360_mix_later;
+
+static unsigned mix_finish(void) {
+    unsigned n = mix_pending;
+    mix_pending = 0;
+    if (n > 0) {
+        fx_run(mix_block, n);
+        ch360_plat_audio_native(mix_block, (int)n);
+    }
+    return n;
+}
+
 /* ---- the mix carried on through a late frame ----
  * The game's thread mixes each frame's samples a little ahead of the output (ConsoleHost.AudioLead,
  * 15 ms): a frame later than that ran the output dry, a gap (the twenty-ninth run: the sound crackled at
@@ -959,6 +985,7 @@ enum { CONT_MAX = 128 };
 typedef struct mix_cont {
     U32 key, kind, id, loop, total, channels, f0, istep, ended;
     float t, fstep, gl, gr;
+    U32 bus;
 } mix_cont;
 static mix_cont conts[CONT_MAX], conts_next[CONT_MAX];
 static unsigned cont_count, cont_next_count, cont_frames;   /* voices kept; frames carried on since the last mix */
@@ -1075,6 +1102,7 @@ U32 i5_ch3609_mixX5Fbegin(wasmModuleInstance* inst, U32 frames) {
     if (mix_open) game_unlock();   /* one begun and never ended */
     game_lock();
     mix_open = 1;
+    mix_finish();
     cont_next_count = 0;
     mix_frames = frames > MIX_MAX_FRAMES ? MIX_MAX_FRAMES : frames;
     memset(mix_block, 0, (size_t)mix_frames * 2 * sizeof(float));
@@ -1217,13 +1245,35 @@ static U32 mix_one(U32 kind, U32 id, U32 start, U32 frames, U32 loop, U32 total,
     return ended;
 }
 
-/* mix_voice(key, kind, id, start, frames, loop, total, channels, f0, t, istep, fstep, gl, gr, out): one
- * voice (key: the engine's, the same each mix while it plays) into the block's samples [start, frames)
+/* mix_fx(topology, n, values, count): the game's mixer's buses and effects (fx_setup; n 0: as they were) and
+ * their values now (fx_values). */
+void i5_ch3606_mixX5Ffx(wasmModuleInstance* inst, U32 topology, U32 n, U32 values, U32 count) {
+    static int topo[3 + FX_BUSES + FX_UNITS * (5 + FX_PARAMS)];
+    static float now[FX_VALUES];
+    unsigned i;
+    (void)inst;
+    if (n > sizeof(topo) / sizeof(topo[0]) || count > FX_VALUES || (n > 0 && !srt_mem_ok(topology, n * 4)) || !srt_mem_ok(values, count * 4)) return;
+    game_lock();
+    if (n > 0) {
+        for (i = 0; i < n; i++) topo[i] = (int)get_u32(srt_mem_ptr(topology) + i * 4);
+        if (!fx_setup(topo, (int)n)) fprintf(stderr, "ch360: the mixer's effects refused (%u values)\n", (unsigned)n);
+    }
+    for (i = 0; i < count; i++) {
+        union { U32 u; float f; } bits;
+        bits.u = get_u32(srt_mem_ptr(values) + i * 4);
+        now[i] = bits.f;
+    }
+    fx_values(now, (int)count);
+    game_unlock();
+}
+
+/* mix_voice(key, kind, id, start, frames, loop, total, channels, f0, t, istep, fstep, gl, gr, bus, out): one
+ * voice (key: the engine's, the same each mix while it plays) into its bus's samples [start, frames)
  * (mix_one). A voice the audio thread carried on goes on from where it got to. out: f0, t, the samples
  * stepped since the start or the last wrap, 1 if it wrapped, and the position at the wrap (f0, t); a
  * voice carried on is given as wrapped at its new position as the block starts. */
 U32 i5_ch3609_mixX5Fvoice(wasmModuleInstance* inst, U32 key, U32 kind, U32 id, U32 start, U32 frames, U32 loop, U32 total,
-                          U32 channels, U32 f0, F32 t, U32 istep, F32 fstep, F32 gl, F32 gr, U32 out) {
+                          U32 channels, U32 f0, F32 t, U32 istep, F32 fstep, F32 gl, F32 gr, U32 bus, U32 out) {
     U32 stepped = 0, wrapped = 0, wrap_f0 = 0, ended = 0, k;
     float wrap_t = 0.0f;
     union { float f; U32 u; } bits;
@@ -1255,7 +1305,8 @@ U32 i5_ch3609_mixX5Fvoice(wasmModuleInstance* inst, U32 key, U32 kind, U32 id, U
                 break;
             }
     if (!ended)
-        ended = mix_one(kind, id, start, frames, loop, total, channels, &f0, &t, istep, fstep, gl, gr, mix_block, &stepped,
+        ended = mix_one(kind, id, start, frames, loop, total, channels, &f0, &t, istep, fstep, gl, gr,
+                        fx_voice(bus, mix_block, mix_frames), &stepped,
                         &wrapped, &wrap_f0, &wrap_t);
     if (!ended && cont_next_count < CONT_MAX) {
         mix_cont* c = &conts_next[cont_next_count++];
@@ -1271,6 +1322,7 @@ U32 i5_ch3609_mixX5Fvoice(wasmModuleInstance* inst, U32 key, U32 kind, U32 id, U
         c->fstep = fstep;
         c->gl = gl;
         c->gr = gr;
+        c->bus = bus;
         c->ended = 0;
     }
     res = srt_mem_ptr(out);
@@ -1289,7 +1341,8 @@ U32 i5_ch3609_mixX5Fvoice(wasmModuleInstance* inst, U32 key, U32 kind, U32 id, U
 void i5_ch3607_mixX5Fend(wasmModuleInstance* inst, U32 frames) {
     (void)inst;
     if (frames > mix_frames) frames = mix_frames;
-    if (frames > 0) ch360_plat_audio_native(mix_block, (int)frames);
+    mix_pending = frames;
+    if (!ch360_mix_later) mix_finish();
     memcpy(conts, conts_next, cont_next_count * sizeof(mix_cont));
     cont_count = cont_next_count;
     cont_frames = 0;
@@ -1299,6 +1352,23 @@ void i5_ch3607_mixX5Fend(wasmModuleInstance* inst, U32 frames) {
     }
 }
 
+/* The audio thread, before it looks at its output: the last mix's effects, if they are still to run. */
+void ch360_mix_flush(void) {
+    if (mix_pending == 0 || !__sync_bool_compare_and_swap(&mix_owner, 0, 2)) return;
+    mix_finish();
+    __sync_lock_release(&mix_owner);
+}
+
+/* The frames queued for output, those still to have their effects run too (-1: no output). */
+int ch360_mix_queued(void) {
+    int n;
+    game_lock();
+    n = ch360_plat_audio_queued();
+    if (n >= 0) n += (int)mix_pending;
+    game_unlock();
+    return n;
+}
+
 /* The audio thread, its output running low: the last mix's voices on for frames more (at most
  * MIX_MAX_FRAMES), straight to the output; the frames, or 0 while the game's thread holds the mixer (its
  * block is coming) or nothing plays. */
@@ -1306,6 +1376,11 @@ int ch360_mix_extend(int frames) {
     static float block[MIX_MAX_FRAMES * 2];
     unsigned k, live = 0;
     if (frames <= 0 || frames > MIX_MAX_FRAMES || !__sync_bool_compare_and_swap(&mix_owner, 0, 2)) return 0;
+    if (mix_pending > 0) {   /* a block was waiting after all */
+        live = mix_finish();
+        __sync_lock_release(&mix_owner);
+        return (int)live;
+    }
     memset(block, 0, (size_t)frames * 2 * sizeof(float));
     for (k = 0; k < cont_count; k++) {
         mix_cont* c = &conts[k];
@@ -1319,10 +1394,11 @@ int ch360_mix_extend(int frames) {
             continue;
         }
         c->ended = mix_one(c->kind, c->id, 0, (U32)frames, c->loop, c->total, c->channels, &c->f0, &c->t, c->istep, c->fstep,
-                           c->gl, c->gr, block, &stepped, &wrapped, &wrap_f0, &wrap_t);
+                           c->gl, c->gr, fx_voice(c->bus, block, (unsigned)frames), &stepped, &wrapped, &wrap_f0, &wrap_t);
         live++;
     }
     if (live > 0) {
+        fx_run(block, (unsigned)frames);
         ch360_plat_audio_native(block, frames);
         cont_frames += (unsigned)frames;
         carried_frames += (unsigned)frames;

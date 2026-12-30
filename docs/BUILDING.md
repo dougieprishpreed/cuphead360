@@ -442,6 +442,13 @@ writes the stack behind the first game log messages holding the text, and
 `CH360_TRACE_VOICES=<n>` lists the clips playing whenever n, 2n, 3n...
 sounds play at once. Like Unity, at most 32 sounds are heard at once; the
 least important past that play silently until they end.
+The host mixes them through the game's own audio mixer
+(`console/ch360_fx.h`): each group's filters, equalisers, compressors and
+flanger, and the music lowered under the effects, with the values the game
+sets for menus, fights, pauses and the vintage audio option. Only the
+mixer's reverb is left out. `CH360_MIX_FX=0` (in `CH360_GUEST_ENV` or
+`env.txt`) mixes with the groups' volumes alone, for comparison. The .NET
+player always does.
 `CH360_TRACE_SPAWN=<name>,<name>` follows every object made from a prefab
 whose name holds one of the names: `SPAWN` lines for where it was made,
 each of its first 24 frames' sprites (drawn where, at what alpha, or why
