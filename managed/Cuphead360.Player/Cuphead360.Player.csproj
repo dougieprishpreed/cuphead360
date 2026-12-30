@@ -61,6 +61,7 @@
   <!-- NativeAOT-LLVM to a WASI preview1 core module, as Spire360 builds it. -->
   <PropertyGroup Condition="'$(CupheadWasm)' == 'true'">
     <PublishTrimmed>true</PublishTrimmed>
+    <DefineConstants>$(DefineConstants);CUPHEAD_WASM</DefineConstants>
     <SelfContained>true</SelfContained>
     <MSBuildEnableWorkloadResolver>false</MSBuildEnableWorkloadResolver>
     <WasmEnableExceptionHandling>false</WasmEnableExceptionHandling>
@@ -70,6 +71,9 @@
     <IlcTreatWarningsAsErrors>false</IlcTreatWarningsAsErrors>
     <IlcGenerateMstatFile>true</IlcGenerateMstatFile>
   </PropertyGroup>
+  <ItemGroup Condition="'$(CupheadWasm)' == 'true'">
+    <Compile Remove="DirectCheck.cs" />
+  </ItemGroup>
   <ItemGroup Condition="'$(CupheadIlcParallelism)' != ''">
     <IlcArg Include="--parallelism:$(CupheadIlcParallelism)" />
   </ItemGroup>

@@ -98,10 +98,235 @@ namespace Cuphead360.Engine
             var src = (Objects.Of(clip) as NAsset)?.Source;
             if (src == null) return null;
             if (cache.TryGetValue(src, out var d)) { if (d.Clip == null) d.Clip = clip; return d; }
-            d = new ClipData { Clip = clip };
-            d.Read(src);
+            d = Parsed(src);
+            if (d != null) { parsed.Remove(src); d.Clip = clip; d.Finish(src); }
+            else
+            {
+                d = new ClipData { Clip = clip };
+                d.Read(src);
+            }
             cache[src] = d;
             return d;
+        }
+
+        // Clips read by the load's warm-up (ControllerData.WarmNext) and not built yet: their objects aren't resolved.
+        static readonly Dictionary<ChobObject, ClipData> parsed = new Dictionary<ChobObject, ClipData>();
+        internal static void ForgetParsed() => parsed.Clear();
+        PPtr[] pptrs, scripts, eventObjects;   // until Finish
+
+        /// <summary>The clip read from its bytes (ChobCursor), kept until it is built; null: read it from its tree.</summary>
+        static ClipData Parsed(ChobObject co)
+        {
+            if (parsed.TryGetValue(co, out var d)) return d;
+            if (!ChobCursor.Open(co, out var c)) return null;
+            d = new ClipData();
+            float? denseRate = null;
+            var none = Array.Empty<PPtr>();
+            d.pptrs = none; d.scripts = none; d.eventObjects = none;
+            for (int n = c.Map(); n > 0; n--)
+                switch (c.Key())
+                {
+                    case ChobCursor.K.name: d.Name = c.Str(); break;
+                    case ChobCursor.K.sampleRate: d.SampleRate = c.Float(60f); break;
+                    case ChobCursor.K.muscleClip:
+                        for (int m = c.Map(); m > 0; m--)
+                            switch (c.Key())
+                            {
+                                case ChobCursor.K.startTime: d.Start = c.Float(); break;
+                                case ChobCursor.K.stopTime: d.Stop = c.Float(); break;
+                                case ChobCursor.K.loopTime: d.Loop = c.Bool(); break;
+                                case ChobCursor.K.clip:
+                                    if (c.Data(out int after)) { d.ReadCurves(ref c, ref denseRate); c.EndData(after); }
+                                    break;
+                                default: c.Skip(); break;
+                            }
+                        break;
+                    case ChobCursor.K.clipBindingConstant:
+                        for (int m = c.Map(); m > 0; m--)
+                            switch (c.Key())
+                            {
+                                case ChobCursor.K.pptrCurveMapping:
+                                    {
+                                        int k = c.List();
+                                        d.pptrs = k == 0 ? none : new PPtr[k];
+                                        for (int i = 0; i < k; i++) d.pptrs[i] = c.Ptr();
+                                        break;
+                                    }
+                                case ChobCursor.K.genericBindings: d.ReadBindings(ref c); break;
+                                default: c.Skip(); break;
+                            }
+                        break;
+                    case ChobCursor.K.events: d.ReadEvents(ref c); break;
+                    default: c.Skip(); break;
+                }
+            if (c.Bad) return null;
+            d.denseRate = denseRate ?? d.SampleRate;
+            parsed[co] = d;
+            return d;
+        }
+
+        /// <summary>The sprites a clip's curves show (its other objects too), read from its bytes or its tree.</summary>
+        internal static IEnumerable<PPtr> Shown(ChobObject clip)
+        {
+            if (Parsed(clip) is ClipData d) return d.pptrs;
+            var l = new List<PPtr>();
+            foreach (var e in Tree.List(Tree.Get(clip.Tree, "m_ClipBindingConstant"), "pptrCurveMapping")) if (e is PPtr p) l.Add(p);
+            return l;
+        }
+
+        /// <summary>m_Clip's data: the streamed, dense and constant curves.</summary>
+        void ReadCurves(ref ChobCursor c, ref float? denseRate)
+        {
+            for (int n = c.Map(); n > 0; n--)
+                switch (c.Key())
+                {
+                    case ChobCursor.K.streamedClip:
+                        {
+                            uint[] words = null;
+                            int count = 0;
+                            for (int m = c.Map(); m > 0; m--)
+                                switch (c.Key())
+                                {
+                                    case ChobCursor.K.data: words = c.Words(out count); break;
+                                    case ChobCursor.K.curveCount: streamedCount = (int)c.Int(); break;
+                                    default: c.Skip(); break;
+                                }
+                            Streamed(words, count);
+                            break;
+                        }
+                    case ChobCursor.K.denseClip:
+                        for (int m = c.Map(); m > 0; m--)
+                            switch (c.Key())
+                            {
+                                case ChobCursor.K.denseCurveCount: denseCount = (int)c.Int(); break;
+                                case ChobCursor.K.frameCount: denseFrames = (int)c.Int(); break;
+                                case ChobCursor.K.sampleRate: denseRate = c.Float(SampleRate); break;
+                                case ChobCursor.K.beginTime: denseBegin = c.Float(); break;
+                                case ChobCursor.K.sampleArray: dense = c.Floats(); break;
+                                default: c.Skip(); break;
+                            }
+                        break;
+                    case ChobCursor.K.constantClip:
+                        for (int m = c.Map(); m > 0; m--)
+                            if (c.Key() == ChobCursor.K.data) constants = c.Floats();
+                            else c.Skip();
+                        constCount = constants.Length;
+                        break;
+                    default: c.Skip(); break;
+                }
+        }
+
+        /// <summary>Streamed curves: frames of (time, keys (curve, 4 coefficients)); the keys counted first.</summary>
+        void Streamed(uint[] words, int n)
+        {
+            keyTimes = new float[streamedCount][];
+            keyCoeffs = new float[streamedCount][];
+            var at = new int[streamedCount];
+            for (int pass = 0; pass < 2; pass++)
+            {
+                for (int p = 0; p + 2 <= n;)
+                {
+                    float time = BitConverter.Int32BitsToSingle((int)words[p]);
+                    int keys = (int)words[p + 1];
+                    p += 2;
+                    for (int k = 0; k < keys && p + 5 <= n; k++, p += 5)
+                    {
+                        uint ci = words[p];
+                        if (ci >= (uint)at.Length) continue;
+                        int i = at[ci]++;
+                        if (pass == 0) continue;
+                        keyTimes[ci][i] = time;
+                        var co = keyCoeffs[ci];
+                        i *= 4;
+                        co[i] = BitConverter.Int32BitsToSingle((int)words[p + 1]);
+                        co[i + 1] = BitConverter.Int32BitsToSingle((int)words[p + 2]);
+                        co[i + 2] = BitConverter.Int32BitsToSingle((int)words[p + 3]);
+                        co[i + 3] = BitConverter.Int32BitsToSingle((int)words[p + 4]);
+                    }
+                }
+                if (pass == 0)
+                    for (int i = 0; i < at.Length; i++) { keyTimes[i] = new float[at[i]]; keyCoeffs[i] = new float[4 * at[i]]; at[i] = 0; }
+            }
+        }
+
+        void ReadBindings(ref ChobCursor c)
+        {
+            int n = c.List();
+            Bindings = new Binding[n];
+            scripts = new PPtr[n];
+            for (int i = 0; i < n; i++)
+            {
+                var bd = new Binding();
+                for (int m = c.Map(); m > 0; m--)
+                    switch (c.Key())
+                    {
+                        case ChobCursor.K.path: bd.Path = (uint)c.Int(); break;
+                        case ChobCursor.K.attribute: bd.Attribute = (uint)c.Int(); break;
+                        case ChobCursor.K.typeID: bd.TypeId = (int)c.Int(); break;
+                        case ChobCursor.K.customType: bd.CustomType = (int)c.Int(); break;
+                        case ChobCursor.K.isPPtrCurve: bd.IsPPtr = c.Int() != 0; break;
+                        case ChobCursor.K.script: scripts[i] = c.Ptr(); break;
+                        default: c.Skip(); break;
+                    }
+                Bindings[i] = bd;
+            }
+        }
+
+        void ReadEvents(ref ChobCursor c)
+        {
+            int n = c.List();
+            Events = new Event[n];
+            eventObjects = new PPtr[n];
+            for (int i = 0; i < n; i++)
+            {
+                var e = new Event { Function = "", Str = "" };
+                for (int m = c.Map(); m > 0; m--)
+                    switch (c.Key())
+                    {
+                        case ChobCursor.K.time: e.Time = c.Float(); break;
+                        case ChobCursor.K.functionName: e.Function = c.Str(); break;
+                        case ChobCursor.K.data: e.Str = c.Str(); break;
+                        case ChobCursor.K.floatParameter: e.Float = c.Float(); break;
+                        case ChobCursor.K.intParameter: e.Int = (int)c.Int(); break;
+                        case ChobCursor.K.messageOptions: e.Options = (int)c.Int(); break;
+                        case ChobCursor.K.objectReferenceParameter: eventObjects[i] = c.Ptr(); break;
+                        default: c.Skip(); break;
+                    }
+                Events[i] = e;
+            }
+        }
+
+        /// <summary>The objects a clip read from its bytes names: its sprites, its bindings' scripts, its events' objects.</summary>
+        void Finish(ChobObject co)
+        {
+            PPtrs = new UObject[pptrs.Length];
+            for (int i = 0; i < pptrs.Length; i++) PPtrs[i] = AssetDb.Resolve(co.File, pptrs[i]);
+            int curve = 0;
+            for (int i = 0; i < Bindings.Length; i++)
+            {
+                ref var bd = ref Bindings[i];
+                bd.FirstCurve = curve;
+                bd.CurveCount = CurvesOf(bd);
+                if (!scripts[i].IsNull) bd.Script = ScriptOf(co, scripts[i]);
+                curve += bd.CurveCount;
+            }
+            for (int i = 0; i < Events.Length; i++) Events[i].Obj = AssetDb.Resolve(co.File, eventObjects[i]);
+            if (Events.Length > 1)
+            {
+                var evs = new List<Event>(Events);
+                evs.Sort((a, b) => a.Time.CompareTo(b.Time));
+                Events = evs.ToArray();
+            }
+            pptrs = scripts = eventObjects = null;
+        }
+
+        static int CurvesOf(in Binding bd) => bd.TypeId == 4 ? (bd.Attribute == 2 ? 4 : bd.Attribute >= 1 && bd.Attribute <= 4 ? 3 : 1) : 1;
+
+        static Type ScriptOf(ChobObject co, PPtr sp)
+        {
+            if (!(AssetDb.Lookup(co.File, sp) is ChobObject ms)) return null;
+            string ns = Tree.Str(ms.Tree, "m_Namespace"), cls = Tree.Str(ms.Tree, "m_ClassName");
+            return Find.TypeByName(ns.Length > 0 ? ns + "." + cls : cls);
         }
 
         void Read(ChobObject co)
@@ -165,13 +390,9 @@ namespace Cuphead360.Engine
                     TypeId = (int)Tree.Int(b, "typeID"), CustomType = (int)Tree.Int(b, "customType"),
                     IsPPtr = Tree.Int(b, "isPPtrCurve") != 0, FirstCurve = curve,
                 };
-                bd.CurveCount = bd.TypeId == 4 ? (bd.Attribute == 2 ? 4 : bd.Attribute >= 1 && bd.Attribute <= 4 ? 3 : 1) : 1;
+                bd.CurveCount = CurvesOf(bd);
                 var sp = Tree.Ptr(b, "script");
-                if (!sp.IsNull && AssetDb.Lookup(co.File, sp) is ChobObject ms)
-                {
-                    string ns = Tree.Str(ms.Tree, "m_Namespace"), cls = Tree.Str(ms.Tree, "m_ClassName");
-                    bd.Script = Find.TypeByName(ns.Length > 0 ? ns + "." + cls : cls);
-                }
+                if (!sp.IsNull) bd.Script = ScriptOf(co, sp);
                 curve += bd.CurveCount;
                 list.Add(bd);
             }
@@ -425,6 +646,8 @@ namespace Cuphead360.Engine
             warmClips = null;
             warmSprites = null;
             warmStage = warmAt = 0;
+            parsed.Clear();
+            ClipData.ForgetParsed();
         }
 
         /// <summary>
@@ -481,8 +704,6 @@ namespace Cuphead360.Engine
         public static void NewLoad() => warmedKeep.Clear();
         static List<ChobObject> warmClips;
         static List<(ChobFile from, PPtr p, ChobObject at)> warmSprites;
-        static readonly System.Runtime.CompilerServices.ConditionalWeakTable<UObject, Texture> spriteTextures =
-            new System.Runtime.CompilerServices.ConditionalWeakTable<UObject, Texture>();
         static int warmStage, warmAt;
 
         static int FileOrder(ChobObject a, ChobObject b)
@@ -506,8 +727,8 @@ namespace Cuphead360.Engine
                         foreach (var c in warming)
                         {
                             if (c == null || !(Objects.Of(c) is NAsset a) || a.Destroyed || !(a.Source is ChobObject co) || co.Type != "AnimatorController" || cache.ContainsKey(co)) continue;
-                            foreach (var e in Tree.List(co.Tree, "m_AnimationClips"))
-                                if (e is PPtr p && AssetDb.Lookup(co.File, p) is ChobObject clip && !ClipData.Cached(clip)) clips.Add(clip);
+                            foreach (var p in ClipsOf(co))
+                                if (!p.IsNull && AssetDb.Lookup(co.File, p) is ChobObject clip && !ClipData.Cached(clip)) clips.Add(clip);
                         }
                         warmClips = new List<ChobObject>(clips);
                         warmClips.Sort(FileOrder);
@@ -519,10 +740,10 @@ namespace Cuphead360.Engine
                 case 1:
                     if (warmAt < warmClips.Count)
                     {
-                        // the sprites a clip's curves show (its tree is read again when the clip is built)
+                        // the sprites a clip's curves show
                         var clip = warmClips[warmAt++];
-                        foreach (var e in Tree.List(Tree.Get(clip.Tree, "m_ClipBindingConstant"), "pptrCurveMapping"))
-                            if (e is PPtr p && AssetDb.Lookup(clip.File, p) is ChobObject sp && sp.Type == "Sprite") warmSprites.Add((clip.File, p, sp));
+                        foreach (var p in ClipData.Shown(clip))
+                            if (!p.IsNull && AssetDb.Lookup(clip.File, p) is ChobObject sp && sp.Type == "Sprite") warmSprites.Add((clip.File, p, sp));
                         return true;
                     }
                     {
@@ -539,15 +760,10 @@ namespace Cuphead360.Engine
                     // showed, its record came from the drive in that frame (Forest Follies' first visit read eight)
                     for (int k = 0; k < 8 && warmAt < warmSprites.Count; k++, warmAt++)
                     {
-                        var (from, p, at) = warmSprites[warmAt];
-                        var sprite = AssetDb.Resolve(from, p);
-                        var tex = Tree.Ptr(Tree.Get(at.Tree, "m_RD"), "texture");
-                        // kept while the sprite is (the load's unload pass let a texture nothing held go again)
-                        if (!tex.IsNull && AssetDb.Resolve(at.File, tex) is Texture t)
-                        {
-                            Icalls.FileSize(t);
-                            if (sprite != null) spriteTextures.AddOrUpdate(sprite, t);
-                        }
+                        var (from, p, _) = warmSprites[warmAt];
+                        // the texture kept while the sprite is (the load's unload pass let a texture nothing held go again):
+                        // its record holds it
+                        if (AssetDb.Resolve(from, p) is Sprite sprite && Sprites.Of(sprite)?.Texture is Texture t && t != null) Icalls.FileSize(t);
                     }
                     if (warmAt < warmSprites.Count) return true;
                     warmSprites = null;
@@ -566,6 +782,8 @@ namespace Cuphead360.Engine
                     warming.Clear();
                     warmAt = 0;
                     warmStage = 0;
+                    parsed.Clear();
+                    ClipData.ForgetParsed();
                     return unread.Count > 0;
             }
         }
@@ -592,10 +810,356 @@ namespace Cuphead360.Engine
                 ClipData.Restore(d.Clips);
                 return d;
             }
-            d = new ControllerData();
-            d.Read(src);
+            d = Parsed(src);
+            if (d != null) { parsed.Remove(src); d.Finish(src); }
+            else
+            {
+                d = new ControllerData();
+                d.Read(src);
+            }
             cache[src] = d;
             return d;
+        }
+
+        // Controllers read by the load's warm-up and not built yet: their clips aren't resolved (clipPtrs).
+        static readonly Dictionary<ChobObject, ControllerData> parsed = new Dictionary<ChobObject, ControllerData>();
+        PPtr[] clipPtrs;
+
+        /// <summary>The controller's clips.</summary>
+        static IEnumerable<PPtr> ClipsOf(ChobObject co)
+        {
+            if (Parsed(co) is ControllerData d) return d.clipPtrs;
+            var l = new List<PPtr>();
+            foreach (var e in Tree.List(co.Tree, "m_AnimationClips")) if (e is PPtr p) l.Add(p);
+            return l;
+        }
+
+        /// <summary>The controller read from its bytes (ChobCursor), kept until it is built; null: read it from its tree.</summary>
+        static ControllerData Parsed(ChobObject co)
+        {
+            if (parsed.TryGetValue(co, out var d)) return d;
+            if (!ChobCursor.Open(co, out var c)) return null;
+            d = new ControllerData { clipPtrs = Array.Empty<PPtr>() };
+            float[] floats = null;
+            long[] ints = null;
+            bool[] bools = null;
+            for (int n = c.Map(); n > 0; n--)
+                switch (c.Key())
+                {
+                    case ChobCursor.K.tos:
+                        for (int k = c.List(); k > 0; k--)
+                        {
+                            int two = c.List();
+                            if (two != 2) { for (; two > 0; two--) c.Skip(); continue; }
+                            long h = c.Int(long.MinValue);
+                            string s = c.Str();
+                            if (h != long.MinValue) d.Names[(uint)h] = s;
+                        }
+                        break;
+                    case ChobCursor.K.animationClips:
+                        d.clipPtrs = new PPtr[c.List()];
+                        for (int k = 0; k < d.clipPtrs.Length; k++) d.clipPtrs[k] = c.Ptr();
+                        break;
+                    case ChobCursor.K.controller:
+                        for (int m = c.Map(); m > 0; m--)
+                            switch (c.Key())
+                            {
+                                case ChobCursor.K.layerArray:
+                                    d.Layers = new Layer[c.List()];
+                                    for (int k = 0; k < d.Layers.Length; k++) d.Layers[k] = ReadLayer(ref c);
+                                    break;
+                                case ChobCursor.K.stateMachineArray:
+                                    d.Machines = new Machine[c.List()];
+                                    for (int k = 0; k < d.Machines.Length; k++) d.Machines[k] = ReadMachine(ref c, co);
+                                    break;
+                                case ChobCursor.K.values:
+                                    if (c.Data(out int after))
+                                    {
+                                        for (int q = c.Map(); q > 0; q--)
+                                            if (c.Key() == ChobCursor.K.valueArray)
+                                            {
+                                                d.Params = new Param[c.List()];
+                                                for (int k = 0; k < d.Params.Length; k++) d.Params[k] = ReadParam(ref c);
+                                            }
+                                            else c.Skip();
+                                        c.EndData(after);
+                                    }
+                                    break;
+                                case ChobCursor.K.defaultValues:
+                                    if (c.Data(out int after2))
+                                    {
+                                        for (int q = c.Map(); q > 0; q--)
+                                            switch (c.Key())
+                                            {
+                                                case ChobCursor.K.floatValues: floats = c.Floats(); break;
+                                                case ChobCursor.K.intValues: ints = new long[c.List()]; for (int k = 0; k < ints.Length; k++) ints[k] = c.Int(); break;
+                                                case ChobCursor.K.boolValues: bools = new bool[c.List()]; for (int k = 0; k < bools.Length; k++) bools[k] = c.Bool(); break;
+                                                default: c.Skip(); break;
+                                            }
+                                        c.EndData(after2);
+                                    }
+                                    break;
+                                default: c.Skip(); break;
+                            }
+                        break;
+                    default: c.Skip(); break;
+                }
+            if (c.Bad) return null;
+            foreach (var l in d.Layers) l.Name = d.NameOf(l.Binding);
+            d.LinkLayers();
+            foreach (var p in d.Params)
+            {
+                p.Name = d.NameOf(p.Id);
+                if (p.Type == AnimatorControllerParameterType.Float) { if (floats != null && p.Index < floats.Length) p.DefaultFloat = floats[p.Index]; }
+                else if (p.Type == AnimatorControllerParameterType.Int) { if (ints != null && p.Index < ints.Length) p.DefaultInt = (int)ints[p.Index]; }
+                else if (p.Type == AnimatorControllerParameterType.Bool || p.Type == AnimatorControllerParameterType.Trigger) { if (bools != null && p.Index < bools.Length) p.DefaultBool = bools[p.Index]; }
+            }
+            parsed[co] = d;
+            return d;
+        }
+
+        void Finish(ChobObject co)
+        {
+            ClipObjects = new UObject[clipPtrs.Length];
+            Clips = new ClipData[clipPtrs.Length];
+            for (int i = 0; i < clipPtrs.Length; i++)
+            {
+                ClipObjects[i] = AssetDb.Resolve(co.File, clipPtrs[i]);
+                Clips[i] = ClipObjects[i] != null ? ClipData.Of(ClipObjects[i]) : null;
+            }
+            clipPtrs = null;
+        }
+
+        static Layer ReadLayer(ref ChobCursor c)
+        {
+            var l = new Layer();
+            if (!c.Data(out int after)) return l;
+            for (int n = c.Map(); n > 0; n--)
+                switch (c.Key())
+                {
+                    case ChobCursor.K.stateMachineIndex: l.Machine = (int)c.Int(); break;
+                    case ChobCursor.K.defaultWeight: l.DefaultWeight = c.Float(); break;
+                    case ChobCursor.K.binding: l.Binding = (uint)c.Int(); break;
+                    case ChobCursor.K.motionSetIndex: l.MotionSet = (int)c.Int(); break;
+                    case ChobCursor.K.syncedTiming: l.SyncedTiming = c.Bool(); break;
+                    default: c.Skip(); break;
+                }
+            c.EndData(after);
+            return l;
+        }
+
+        static Param ReadParam(ref ChobCursor c)
+        {
+            var p = new Param();
+            for (int n = c.Map(); n > 0; n--)
+                switch (c.Key())
+                {
+                    case ChobCursor.K.id: p.Id = (uint)c.Int(); break;
+                    case ChobCursor.K.type: p.Type = (AnimatorControllerParameterType)c.Int(); break;
+                    case ChobCursor.K.index: p.Index = (int)c.Int(); break;
+                    default: c.Skip(); break;
+                }
+            return p;
+        }
+
+        static Machine ReadMachine(ref ChobCursor c, ChobObject co)
+        {
+            var mach = new Machine();
+            if (!c.Data(out int after)) return mach;
+            for (int n = c.Map(); n > 0; n--)
+                switch (c.Key())
+                {
+                    case ChobCursor.K.defaultState: mach.DefaultState = (int)c.Int(); break;
+                    case ChobCursor.K.stateArray:
+                        mach.States = new State[c.List()];
+                        for (int k = 0; k < mach.States.Length; k++) mach.States[k] = ReadState(ref c, co);
+                        break;
+                    case ChobCursor.K.anyStateTransitions: mach.AnyState = ReadTransitions(ref c, false); break;
+                    case ChobCursor.K.selectorArray:
+                        mach.Selectors = new Selector[c.List()];
+                        for (int k = 0; k < mach.Selectors.Length; k++)
+                        {
+                            var sel = mach.Selectors[k] = new Selector();
+                            if (!c.Data(out int after2)) continue;
+                            for (int m = c.Map(); m > 0; m--)
+                                switch (c.Key())
+                                {
+                                    case ChobCursor.K.isEntry: sel.IsEntry = c.Bool(); break;
+                                    case ChobCursor.K.fullPathID: sel.FullPath = (uint)c.Int(); break;
+                                    case ChobCursor.K.transitions: sel.Transitions = ReadTransitions(ref c, true); break;
+                                    default: c.Skip(); break;
+                                }
+                            c.EndData(after2);
+                        }
+                        break;
+                    default: c.Skip(); break;
+                }
+            c.EndData(after);
+            return mach;
+        }
+
+        static State ReadState(ref ChobCursor c, ChobObject co)
+        {
+            var st = new State();
+            if (!c.Data(out int after)) return st;
+            long[] sets = Array.Empty<long>();
+            Motion[] motions = Array.Empty<Motion>();
+            int[] nodes = Array.Empty<int>();
+            for (int n = c.Map(); n > 0; n--)
+                switch (c.Key())
+                {
+                    case ChobCursor.K.nameID: st.NameId = (uint)c.Int(); break;
+                    case ChobCursor.K.pathID: st.PathId = (uint)c.Int(); break;
+                    case ChobCursor.K.fullPathID: st.FullPathId = (uint)c.Int(); break;
+                    case ChobCursor.K.tagID: st.TagId = (uint)c.Int(); break;
+                    case ChobCursor.K.speedParamID: st.SpeedParam = (uint)c.Int(); break;
+                    case ChobCursor.K.speed: st.Speed = c.Float(1f); break;
+                    case ChobCursor.K.cycleOffset: st.CycleOffset = c.Float(); break;
+                    case ChobCursor.K.loop: st.Loop = c.Bool(); break;
+                    case ChobCursor.K.writeDefaults: st.WriteDefaults = c.Bool(true); break;
+                    case ChobCursor.K.transitions: st.Transitions = ReadTransitions(ref c, false); break;
+                    case ChobCursor.K.blendTreeIndices:
+                        sets = new long[c.List()];
+                        for (int k = 0; k < sets.Length; k++) sets[k] = c.Int();
+                        break;
+                    case ChobCursor.K.blendTrees:
+                        motions = new Motion[c.List()];
+                        nodes = new int[motions.Length];
+                        for (int k = 0; k < motions.Length; k++) motions[k] = ReadMotion(ref c, out nodes[k]);
+                        break;
+                    default: c.Skip(); break;
+                }
+            c.EndData(after);
+            // a blend tree constant per motion set (the index array says which, -1 none)
+            if (sets.Length == 0 && motions.Length > 0) sets = new long[] { 0 };
+            st.Sets = new Motion[sets.Length];
+            for (int k = 0; k < sets.Length; k++)
+                if (sets[k] >= 0 && sets[k] < motions.Length)
+                {
+                    st.Sets[k] = motions[sets[k]];
+                    int count = nodes[sets[k]];
+                    if (count > 1 && st.Sets[k].BlendClips == null) AssetDb.Problem("blend tree with " + count + " nodes in " + co.File.Name + " " + co.PathId + " (first clip only)");
+                }
+            return st;
+        }
+
+        /// <summary>ReadMotion(object) from the bytes; nodes: the blend tree's nodes.</summary>
+        static Motion ReadMotion(ref ChobCursor c, out int nodes)
+        {
+            nodes = 0;
+            if (!c.Data(out int after)) return null;
+            long[] clip = Array.Empty<long>();
+            int[] kids = Array.Empty<int>();
+            float[] thresholds = Array.Empty<float>();
+            long blendType = 0;
+            uint param = 0;
+            for (int n = c.Map(); n > 0; n--)
+            {
+                if (c.Key() != ChobCursor.K.nodeArray) { c.Skip(); continue; }
+                clip = new long[c.List()];
+                for (int k = 0; k < clip.Length; k++)
+                {
+                    clip[k] = -1;
+                    if (!c.Data(out int after2)) continue;
+                    for (int m = c.Map(); m > 0; m--)
+                    {
+                        var key = c.Key();
+                        if (key == ChobCursor.K.clipID) clip[k] = c.Int(-1);
+                        else if (k > 0) c.Skip();
+                        else if (key == ChobCursor.K.blendType) blendType = c.Int();
+                        else if (key == ChobCursor.K.blendEventID) param = (uint)c.Int();
+                        else if (key == ChobCursor.K.childIndices)
+                        {
+                            kids = new int[c.List()];
+                            for (int q = 0; q < kids.Length; q++) kids[q] = (int)c.Int();
+                        }
+                        else if (key == ChobCursor.K.blend1dData)
+                        {
+                            if (!c.Data(out int after3)) continue;
+                            for (int q = c.Map(); q > 0; q--)
+                                if (c.Key() == ChobCursor.K.childThresholds) thresholds = c.Floats();
+                                else c.Skip();
+                            c.EndData(after3);
+                        }
+                        else c.Skip();
+                    }
+                    c.EndData(after2);
+                }
+            }
+            c.EndData(after);
+            nodes = clip.Length;
+            if (nodes == 0) return null;
+            var mo = new Motion();
+            if (clip[0] >= 0 && clip[0] < 0xFFFFFFFFL) mo.Clip = (int)clip[0];
+            if (nodes > 1 && blendType == 0 && kids.Length > 0 && thresholds.Length == kids.Length)
+            {
+                // a 1D blend tree of clips (see the other)
+                mo.BlendParam = param;
+                mo.BlendThresholds = thresholds;
+                mo.BlendClips = new int[kids.Length];
+                for (int k = 0; k < kids.Length; k++)
+                {
+                    long cid = kids[k] >= 0 && kids[k] < clip.Length ? clip[kids[k]] : -1;
+                    mo.BlendClips[k] = cid >= 0 && cid < 0xFFFFFFFFL ? (int)cid : -1;
+                }
+                if (mo.Clip < 0) mo.Clip = mo.BlendClips[0];
+            }
+            return mo;
+        }
+
+        /// <summary>A list of transitions (a selector's: its destination and conditions only).</summary>
+        static Transition[] ReadTransitions(ref ChobCursor c, bool selector)
+        {
+            var list = new Transition[c.List()];
+            for (int k = 0; k < list.Length; k++)
+            {
+                var t = list[k] = new Transition();
+                if (!selector) t.CanToSelf = true;
+                if (!c.Data(out int after)) continue;
+                for (int n = c.Map(); n > 0; n--)
+                {
+                    var key = c.Key();
+                    if (key == ChobCursor.K.conditions) t.Conditions = ReadConditions(ref c);
+                    else if (selector) { if (key == ChobCursor.K.destination) t.Destination = (int)c.Int(); else c.Skip(); }
+                    else
+                        switch (key)
+                        {
+                            case ChobCursor.K.destinationState: t.Destination = (int)c.Int(); break;
+                            case ChobCursor.K.fullPathID: t.FullPath = (uint)c.Int(); break;
+                            case ChobCursor.K.id: t.Name = (uint)c.Int(); break;
+                            case ChobCursor.K.userID: t.UserName = (uint)c.Int(); break;
+                            case ChobCursor.K.transitionDuration: t.Duration = c.Float(); break;
+                            case ChobCursor.K.transitionOffset: t.Offset = c.Float(); break;
+                            case ChobCursor.K.exitTime: t.ExitTime = c.Float(); break;
+                            case ChobCursor.K.hasExitTime: t.HasExitTime = c.Bool(); break;
+                            case ChobCursor.K.hasFixedDuration: t.FixedDuration = c.Bool(); break;
+                            case ChobCursor.K.canTransitionToSelf: t.CanToSelf = c.Bool(true); break;
+                            default: c.Skip(); break;
+                        }
+                }
+                c.EndData(after);
+            }
+            return list;
+        }
+
+        static Condition[] ReadConditions(ref ChobCursor c)
+        {
+            var list = new Condition[c.List()];
+            for (int k = 0; k < list.Length; k++)
+            {
+                var cd = list[k] = new Condition();
+                if (!c.Data(out int after)) continue;
+                for (int n = c.Map(); n > 0; n--)
+                    switch (c.Key())
+                    {
+                        case ChobCursor.K.conditionMode: cd.Mode = (int)c.Int(); break;
+                        case ChobCursor.K.eventID: cd.Param = (uint)c.Int(); break;
+                        case ChobCursor.K.eventThreshold: cd.Threshold = c.Float(); break;
+                        default: c.Skip(); break;
+                    }
+                c.EndData(after);
+            }
+            return list;
         }
 
         static Condition[] Conditions(object tr)
@@ -677,6 +1241,13 @@ namespace Cuphead360.Engine
                 layers.Add(layer);
             }
             Layers = layers.ToArray();
+            LinkLayers();
+            ReadMachines(ctl, co);
+        }
+
+        /// <summary>The synced layers' source layers; the base layer's weight.</summary>
+        void LinkLayers()
+        {
             if (NoSynced) foreach (var l in Layers) l.MotionSet = 0;
             for (int i = 0; i < Layers.Length; i++)
                 if (Layers[i].MotionSet > 0)
@@ -688,6 +1259,10 @@ namespace Cuphead360.Engine
                             break;
                         }
             if (Layers.Length > 0) Layers[0].DefaultWeight = 1f;   // the base layer always has full weight
+        }
+
+        void ReadMachines(object ctl, ChobObject co)
+        {
             var machines = new List<Machine>();
             foreach (var m in Tree.List(ctl, "m_StateMachineArray"))
             {

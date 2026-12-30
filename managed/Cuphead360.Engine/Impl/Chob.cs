@@ -140,6 +140,35 @@ namespace Cuphead360.Engine
             set { tree = value; Data = null; Strings = null; DiskPath = null; table = null; }
         }
 
+        /// <summary>
+        /// The object's bytes for ChobCursor (buf from at on, till the next read of any object): false when it has none
+        /// (a tree set at run time) or its font data was left out.
+        /// </summary>
+        internal bool Bytes(out byte[] buf, out int at, out string[] strings)
+        {
+            buf = null; at = 0;
+            strings = Strings ?? table;
+            if (strings == null || HoleLen > 0) return false;
+            if (Data != null) { buf = Data; at = Offset; return true; }
+            if (again != null) { buf = again; return true; }
+            if (File?.SourcePath == null) return false;
+            int blocks0 = ChobFile.BlockReads;
+            buf = File.Span(Offset, Length, out at);
+            ChobFile.ObjectReads++;
+            ChobFile.ObjectBytes += Length;
+            if (ChobFile.TraceReads)
+                Console.WriteLine($"READ {File.Name} {Offset} {Length} 0 {Type} {PathId} frame {Clock.FrameCount} straight blocks {ChobFile.BlockReads - blocks0}");
+            if (Length <= SmallAgainBytes && againBytes + Length <= SmallAgainBudget)
+            {
+                again = new byte[Length];
+                Buffer.BlockCopy(buf, at, again, 0, Length);
+                againBytes += Length;
+                buf = again;
+                at = 0;
+            }
+            return true;
+        }
+
         /// <summary>AssetUnload's pass, after the files no longer read went: the small objects' kept bytes still held.</summary>
         internal static void RecountAgain(IEnumerable<ChobFile> live)
         {
@@ -333,6 +362,39 @@ namespace Cuphead360.Engine
                 Buffer.BlockCopy(b.Data, within, dst, at, n);
                 off += n; at += n; count -= n;
             }
+        }
+
+        static byte[] span = new byte[4 * BlockBytes];
+        /// <summary>count bytes of the file from off, where they are: in their block, or copied to a shared buffer (from
+        /// at on; good until the next read).</summary>
+        internal byte[] Span(long off, int count, out int at)
+        {
+            int within = (int)(off % BlockBytes);
+            if (BlockBudget >= BlockBytes && within + count <= BlockBytes)
+            {
+                var b = BlockAt((int)(off / BlockBytes));
+                if (within + count > b.Count) throw new EndOfStreamException("short CHOB read");
+                at = within;
+                return b.Data;
+            }
+            at = 0;
+            var to = span;
+            if (count > to.Length)
+            {
+                to = new byte[count];
+                if (count <= 512 << 10) span = to;   // the larger atlases' records: once each
+            }
+            ReadAt(off, to, 0, count);
+            return to;
+        }
+
+        ushort[] keys;
+        string[] keysOf;
+        /// <summary>The string table's names as ChobCursor's numbers.</summary>
+        internal ushort[] Keys(string[] table)
+        {
+            if (keysOf != table) { keys = ChobCursor.Number(table); keysOf = table; }
+            return keys;
         }
 
         /// <summary>AssetUnload's pass: the read blocks and open streams go (they would keep every file they came from).</summary>

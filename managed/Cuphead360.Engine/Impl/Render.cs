@@ -450,6 +450,7 @@ namespace Cuphead360.Engine
         static Info FromData(ChobObject co)
         {
             if (co == null) return null;
+            if (FromBytes(co) is Info straight) return straight;
             var t = co.Tree;
             var i = new Info
             {
@@ -473,6 +474,152 @@ namespace Cuphead360.Engine
             ReadMesh(rd, i);
             Simplified(i);
             return i;
+        }
+
+        /// <summary>FromData without the record's tree (ChobCursor), or null: read it from the tree.</summary>
+        static Info FromBytes(ChobObject co)
+        {
+            if (!ChobCursor.Open(co, out var c)) return null;
+            var i = new Info { Pivot = default };
+            PPtr texture = default, atlas = default;
+            for (int n = c.Map(); n > 0; n--)
+                switch (c.Key())
+                {
+                    case ChobCursor.K.name: i.Name = c.Str(); break;
+                    case ChobCursor.K.pixelsToUnits: i.PixelsPerUnit = c.Float(100f); break;
+                    case ChobCursor.K.renderDataKey: i.RenderKey = Key(ref c); break;
+                    case ChobCursor.K.rect: i.Rect = c.Rect(); break;
+                    case ChobCursor.K.pivot: i.Pivot = c.Vec2(); break;
+                    case ChobCursor.K.border: i.Border = c.Vec4(); break;
+                    case ChobCursor.K.atlasTags:
+                        {
+                            var tags = new string[c.List()];
+                            for (int k = 0; k < tags.Length; k++) tags[k] = c.Str();
+                            i.AtlasTags = tags;
+                            break;
+                        }
+                    case ChobCursor.K.spriteAtlas: atlas = c.Ptr(); break;
+                    case ChobCursor.K.rd: ReadRd(ref c, i, out texture); break;
+                    default: c.Skip(); break;
+                }
+            if (c.Bad) return null;
+            i.Texture = AssetDb.Resolve(co.File, texture) as Texture2D;
+            if (!atlas.IsNull) { i.AtlasFile = co.File; i.AtlasPtr = atlas; i.IncludedAtlas = AssetDb.Resolve(co.File, atlas) as SpriteAtlas; }
+            Simplified(i);
+            return i;
+        }
+
+        /// <summary>Key(object) from the bytes.</summary>
+        internal static string Key(ref ChobCursor c)
+        {
+            int n = c.List();
+            if (n < 2) { for (; n > 0; n--) c.Skip(); return null; }
+            long a = 0, b = 0, d = 0, e = 0;
+            for (int m = c.Map(); m > 0; m--)
+                switch (c.Key())
+                {
+                    case ChobCursor.K.data0: a = c.Int(); break;
+                    case ChobCursor.K.data1: b = c.Int(); break;
+                    case ChobCursor.K.data2: d = c.Int(); break;
+                    case ChobCursor.K.data3: e = c.Int(); break;
+                    default: c.Skip(); break;
+                }
+            long id = c.Int();
+            for (n -= 2; n > 0; n--) c.Skip();
+            Span<char> t = stackalloc char[108];
+            int at = 0;
+            Digits(t, ref at, a); t[at++] = '-';
+            Digits(t, ref at, b); t[at++] = '-';
+            Digits(t, ref at, d); t[at++] = '-';
+            Digits(t, ref at, e); t[at++] = ':';
+            Digits(t, ref at, id);
+            return new string(t.Slice(0, at));
+        }
+
+        static void Digits(Span<char> t, ref int at, long v)
+        {
+            ulong u = v < 0 ? (ulong)-v : (ulong)v;
+            if (v < 0) t[at++] = '-';
+            int from = at;
+            while (u > uint.MaxValue) { ulong q = u / 10; t[at++] = (char)('0' + (int)(u - q * 10)); u = q; }
+            uint w = (uint)u;
+            do { uint q = w / 10; t[at++] = (char)('0' + (w - q * 10)); w = q; } while (w != 0);
+            for (int i = from, j = at - 1; i < j; i++, j--) { char x = t[i]; t[i] = t[j]; t[j] = x; }
+        }
+
+        /// <summary>m_RD: the binding and the mesh (ReadBinding and ReadMesh from the bytes).</summary>
+        static void ReadRd(ref ChobCursor c, Info i, out PPtr texture)
+        {
+            texture = default;
+            int vertices = 0, dataAt = 0, dataLen = 0, indexAt = 0, indexLen = 0, nch = 0;
+            bool data = false;
+            Span<int> ch = stackalloc int[4 * 16];   // a channel's stream, offset, format, dimension
+            byte[] index = null;
+            for (int n = c.Map(); n > 0; n--)
+                switch (c.Key())
+                {
+                    case ChobCursor.K.texture: texture = c.Ptr(); break;
+                    case ChobCursor.K.textureRect: i.TextureRect = c.Rect(); break;
+                    case ChobCursor.K.textureRectOffset: i.TextureRectOffset = c.Vec2(); break;
+                    case ChobCursor.K.uvTransform: i.UvTransform = c.Vec4(); break;
+                    case ChobCursor.K.settingsRaw: i.SettingsRaw = (int)c.Int(); break;
+                    case ChobCursor.K.vertexData:
+                        for (int m = c.Map(); m > 0; m--)
+                            switch (c.Key())
+                            {
+                                case ChobCursor.K.vertexCount: vertices = (int)c.Int(); break;
+                                case ChobCursor.K.channels:
+                                    nch = c.List();
+                                    if (nch > 16) { c.Bad = true; for (; nch > 0; nch--) c.Skip(); break; }
+                                    for (int k = 0; k < nch; k++)
+                                        for (int q = c.Map(); q > 0; q--)
+                                            switch (c.Key())
+                                            {
+                                                case ChobCursor.K.stream: ch[4 * k] = (int)c.Int(); break;
+                                                case ChobCursor.K.offset: ch[4 * k + 1] = (int)c.Int(); break;
+                                                case ChobCursor.K.format: ch[4 * k + 2] = (int)c.Int(); break;
+                                                case ChobCursor.K.dimension: ch[4 * k + 3] = (int)c.Int(); break;
+                                                default: c.Skip(); break;
+                                            }
+                                    break;
+                                case ChobCursor.K.dataSize: data = c.Bytes(out dataAt, out dataLen); break;
+                                default: c.Skip(); break;
+                            }
+                        break;
+                    case ChobCursor.K.indexBuffer:
+                        if (c.Buffer[c.Pos] == 7) c.Bytes(out indexAt, out indexLen);
+                        else
+                        {
+                            index = new byte[c.List()];
+                            for (int k = 0; k < index.Length; k++) index[k] = (byte)c.Int();
+                            indexLen = index.Length;
+                        }
+                        break;
+                    default: c.Skip(); break;
+                }
+            if (c.Bad || !data || vertices == 0 || nch == 0) return;
+            int streams = 0;
+            for (int k = 0; k < nch; k++) if (ch[4 * k + 3] > 0) streams = Math.Max(streams, ch[4 * k] + 1);
+            if (streams > 16) { c.Bad = true; return; }
+            Span<int> stride = stackalloc int[16], start = stackalloc int[16];
+            for (int k = 0; k < nch; k++)
+            {
+                int dim = ch[4 * k + 3] & 0xF;
+                if (dim == 0) continue;
+                int s = ch[4 * k];
+                stride[s] = Math.Max(stride[s], ch[4 * k + 1] + dim * formatSize[Math.Min(12, ch[4 * k + 2])]);
+            }
+            for (int s = 1; s < streams; s++) start[s] = (start[s - 1] + stride[s - 1] * vertices + 15) & ~15;
+            var buf = c.Buffer;
+            int at = start[ch[0]] + ch[1], step = stride[ch[0]];
+            var vs = new Vector2[vertices];
+            for (int v = 0; v < vs.Length && at + 8 <= dataLen; v++, at += step)
+                vs[v] = new Vector2(BitConverter.ToSingle(buf, dataAt + at), BitConverter.ToSingle(buf, dataAt + at + 4));
+            i.Vertices = vs;
+            if (index == null) index = buf;
+            var ts = new ushort[indexLen / 2];
+            for (int k = 0; k < ts.Length; k++) ts[k] = BitConverter.ToUInt16(index, indexAt + k * 2);
+            i.Triangles = ts;
         }
 
         // Simplified meshes by render key (tools/simplify_meshes.py: the largest tight meshes as rectangles where
@@ -746,14 +893,25 @@ namespace Cuphead360.Engine
         {
             var src = (Objects.Of(atlas) as NAsset)?.Source;
             if (src == null) return;
-            string tag = Tree.Str(src.Tree, "m_Tag");
+            var map = Straight(src, out string tag);
+            if (map == null) tag = Tree.Str(src.Tree, "m_Tag");
             if (Trace) Log.Line($"TRACE atlas register {tag} id={Objects.Of(atlas)?.InstanceId} destroyed={Objects.Of(atlas)?.Destroyed} frame {Clock.FrameCount}");
             bool fresh = !(byTag.TryGetValue(tag, out var was) && was.Target == atlas);
             var weak = new WeakReference(atlas);
             byTag[tag] = weak;
             requested.Remove(tag);   // answered: if this atlas is unloaded later, sprites ask again
             HashSet<(int, long)> pages = fresh && Prefetch != null ? new HashSet<(int, long)>() : null;
-            foreach (var e in Tree.List(src.Tree, "m_RenderDataMap"))
+            if (map != null)
+            {
+                foreach (var (key, b) in map)
+                {
+                    b.Atlas = weak;
+                    byKey[key] = b;
+                    pages?.Add((b.Texture.FileId, b.Texture.PathId));
+                }
+                version++;
+            }
+            else foreach (var e in Tree.List(src.Tree, "m_RenderDataMap"))
                 if (e is List<object> pair && pair.Count == 2)
                 {
                     string key = Sprites.Key(pair[0]);
@@ -781,6 +939,44 @@ namespace Cuphead360.Engine
                             atlasPages.GetOrCreateValue(atlas).Add(t);
                         }
                     }
+        }
+
+        /// <summary>An atlas's m_RenderDataMap and tag without its tree (ChobCursor), or null: read them from the tree.</summary>
+        static List<(string key, Binding b)> Straight(ChobObject src, out string tag)
+        {
+            tag = "";
+            if (!ChobCursor.Open(src, out var c)) return null;
+            var map = new List<(string, Binding)>();
+            for (int n = c.Map(); n > 0; n--)
+                switch (c.Key())
+                {
+                    case ChobCursor.K.tag: tag = c.Str(); break;
+                    case ChobCursor.K.renderDataMap:
+                        {
+                            int count = c.List();
+                            map.Capacity = count;
+                            for (; count > 0; count--)
+                            {
+                                int two = c.List();
+                                if (two != 2) { for (; two > 0; two--) c.Skip(); continue; }
+                                string key = Sprites.Key(ref c);
+                                var b = new Binding();
+                                for (int m = c.Map(); m > 0; m--)
+                                    switch (c.Key())
+                                    {
+                                        case ChobCursor.K.texture: b.Texture = c.Ptr(); break;
+                                        case ChobCursor.K.textureRect: b.TextureRect = c.Rect(); break;
+                                        case ChobCursor.K.uvTransform: b.UvTransform = c.Vec4(); break;
+                                        case ChobCursor.K.settingsRaw: b.Settings = (int)c.Int(); break;
+                                        default: c.Skip(); break;
+                                    }
+                                if (key != null) map.Add((key, b));
+                            }
+                            break;
+                        }
+                    default: c.Skip(); break;
+                }
+            return c.Bad ? null : map;
         }
 
         static readonly ConditionalWeakTable<SpriteAtlas, List<Texture>> atlasPages = new ConditionalWeakTable<SpriteAtlas, List<Texture>>();

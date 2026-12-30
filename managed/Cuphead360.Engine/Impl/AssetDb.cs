@@ -325,7 +325,7 @@ namespace Cuphead360.Engine
                             return null;
                         }
                         var managed = Lifecycle.NewManaged(type);
-                        Objects.Register(managed, new NAsset { Source = co }, Tree.Str(co.Tree, "m_Name"), persistent: true);
+                        Objects.Register(managed, new NAsset { Source = co }, ChobCursor.NameOf(co), persistent: true);
                         built[(co.File, co.PathId)] = managed;
                         Assets.OnBuilt?.Invoke(managed, co);
                         // Unity binds a sprite to its atlas when the sprite loads (or asks for a late-bound one).

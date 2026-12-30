@@ -45,6 +45,9 @@ namespace Cuphead360.Player
                     }
                 case "fields": return Fields(args.Skip(1).ToArray());
                 case "resource": return Resource(args.Skip(1).ToArray());
+#if !CUPHEAD_WASM
+                case "directcheck": return DirectCheck.Run(args.Skip(1).ToArray());
+#endif
             }
             Console.Error.WriteLine("usage: Cuphead360.Player census [assembly...] | smoke");
             return 2;
