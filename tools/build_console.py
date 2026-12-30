@@ -68,12 +68,18 @@ def stage_native(a):
         sys.exit("no C compiler (clang or gcc)")
     exe = os.path.join(build, ("host_native_cov" if cov else "host_native") + (".exe" if os.name == "nt" else ""))
 
-    # The console's own headers (ch360_host.h's records) are part of every source's input: an object
-    # older than one of them is rebuilt too (a stale host_native.o read the draw list with an old stride).
-    headers = max((os.path.getmtime(os.path.join(ROOT, "console", h)) for h in os.listdir(os.path.join(ROOT, "console")) if h.endswith(".h")), default=0)
+    # The headers are part of a source's input: an object older than one of them is rebuilt too (a stale
+    # host_native.o read the draw list with an old stride). The player's files include only w2c2_base.h and
+    # their own; the console's (ch360_host.h's records) matter to the rest.
+    def newest(folder):
+        return max((os.path.getmtime(os.path.join(folder, h)) for h in os.listdir(folder) if h.endswith(".h")), default=0)
+
+    player_headers = max(newest(os.path.join(ROOT, "console", "w2c2")), newest(CDIR))
+    console_headers = max(player_headers, newest(os.path.join(ROOT, "console")))
 
     def compile_one(src):
         obj = os.path.join(objdir, os.path.splitext(os.path.basename(src))[0] + ".o")
+        headers = player_headers if os.path.abspath(src).startswith(os.path.abspath(CDIR) + os.sep) else console_headers
         if os.path.exists(obj) and os.path.getmtime(obj) > max(os.path.getmtime(src), headers):
             return obj
         cmd = [cc, "-c", "-O" + a.opt, "-w", "-DW2C2_HOST_MEMORY", "-D_CRT_SECURE_NO_WARNINGS", "-fno-strict-aliasing"] + \
