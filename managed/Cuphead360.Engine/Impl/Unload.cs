@@ -77,8 +77,7 @@ namespace Cuphead360.Engine
         {
             if (!SceneLoader.Prepared(name)) return;
             long t0 = System.Diagnostics.Stopwatch.GetTimestamp(), heap0 = GC.GetTotalMemory(false);
-            Run("after " + name);
-            GC.Collect(2, GCCollectionMode.Forced, true, true);
+            Run("after " + name, settle: true);
             HeapAfterPass = GC.GetTotalMemory(false);
             Log.Line($"GC after {name}: heap {heap0 >> 20} -> {GC.GetTotalMemory(false) >> 20} MB in "
                 + $"{(System.Diagnostics.Stopwatch.GetTimestamp() - t0) * 1000 / System.Diagnostics.Stopwatch.Frequency} ms; {HeapSplit()}");
@@ -135,7 +134,8 @@ namespace Cuphead360.Engine
                 && !(r is NGameObject) && !(r is NComponent);
         }
 
-        public static void Run(string why)
+        /// <param name="settle">The pass that ends a load (Settle): its last collection is a compacting one, always made.</param>
+        public static void Run(string why, bool settle = false)
         {
             if (off) return;
             lastFrame = Clock.FrameCount;
@@ -156,8 +156,12 @@ namespace Cuphead360.Engine
             // Animation data only live animators use stays cached (the rest is read again when needed).
             Animators.RetainLiveData();
 
-            var weak = new WeakReference[cands.Count];
-            for (int i = 0; i < cands.Count; i++) { cands[i].UnloadCandidate = true; weak[i] = new WeakReference(cands[i].Managed); }
+            var weak = new System.Runtime.InteropServices.GCHandle[cands.Count];
+            for (int i = 0; i < cands.Count; i++)
+            {
+                cands[i].UnloadCandidate = true;
+                weak[i] = System.Runtime.InteropServices.GCHandle.Alloc(cands[i].Managed, System.Runtime.InteropServices.GCHandleType.Weak);
+            }
             var aside = AssetDb.WeakenBuilt();
             var weakFiles = AssetDb.WeakenFiles();
             for (int i = 0; i < cands.Count; i++) cands[i].Managed = null;
@@ -165,14 +169,18 @@ namespace Cuphead360.Engine
             // Full collections: weak references clear as soon as their objects are unreachable. A released record still
             // held what it pointed at through the round (a prefab's animator its controller, a sprite renderer its sprite
             // and materials), so those went only at the next load's pass, a layer a load: the map after Forest Follies
-            // kept 7 of its converted files (~10 MB). Up to three rounds, the released records dropped between them.
+            // kept 7 of its converted files (~10 MB). Two rounds, the released records dropped between them: a third one
+            // found nothing in any load (each full collection is 0.5-1.1 s of the console's loading screen, and a boss's
+            // load ended with four: three here and Settle's own).
             int released = 0, rounds = 0;
+            string each = "";
             var alive = new bool[cands.Count];
             for (int i = 0; i < cands.Count; i++) alive[i] = true;
-            while (rounds < 3)
+            while (rounds < 2)
             {
                 rounds++;
-                GC.Collect();
+                if (settle && rounds == 2) GC.Collect(2, GCCollectionMode.Forced, true, true);
+                else GC.Collect();
                 GC.KeepAlive(units);
                 int now = 0;
                 for (int i = 0; i < cands.Count; i++)
@@ -186,9 +194,10 @@ namespace Cuphead360.Engine
                     now++;
                 }
                 released += now;
+                each += (rounds > 1 ? "+" : "") + now;
                 // the records it released leave every list (the registries, the colliders' query index) before the next
                 if (now > 0) { Typed.CleanAll(); Physics.ForgetScene(); }
-                if (now == 0) break;
+                if (now == 0 && !settle) break;
             }
             int files = AssetDb.RestoreFiles(weakFiles);   // first: nothing may load a file while the table is empty
             for (int i = 0; i < cands.Count; i++)
@@ -199,6 +208,7 @@ namespace Cuphead360.Engine
                 if (weak[i].Target is UObject o) r.Managed = o;
                 else { Objects.Unloaded(r); released++; }
             }
+            foreach (var h in weak) h.Free();
             AssetDb.RestoreBuilt(aside);
             Audio.ReleaseUnloaded();   // the host mixer's copies of clips that went
             Atlases.Prune();
@@ -206,7 +216,7 @@ namespace Cuphead360.Engine
             Passes++;
             long heap1 = GC.GetTotalMemory(false);
             HeapAfterPass = GC.GetTotalMemory(false);
-            Log.Line($"UNLOAD {why}: {released} of {cands.Count} assets let go ({rounds} collections) in {(System.Diagnostics.Stopwatch.GetTimestamp() - t0) * 1000 / System.Diagnostics.Stopwatch.Frequency} ms; "
+            Log.Line($"UNLOAD {why}: {released} of {cands.Count} assets let go ({each} in {rounds} collections) in {(System.Diagnostics.Stopwatch.GetTimestamp() - t0) * 1000 / System.Diagnostics.Stopwatch.Frequency} ms; "
                 + $"heap {heap0 >> 20} -> {heap1 >> 20} MB, live objects {Objects.LiveCount}; {files} converted files no longer read let go");
         }
 

@@ -247,7 +247,10 @@ namespace Cuphead360.Engine
             {
                 heapBefore = GC.GetTotalMemory(false);
                 if (heapBefore > heapPeak) heapPeak = heapBefore;
-                if (!MidLoadCollect || heapBefore - heap0 < (8L << 20) || AssetUnload.LightHeap()) return;
+                // The build leaves little garbage since it reads without trees (2 MB of 74 in Glumstone's): under this
+                // heap the activation (12 MB at most) stays well below what loads have peaked at (97 MB), and the
+                // collection, 0.5-1 s of the console's loading screen, waits for Settle's.
+                if (!MidLoadCollect || heapBefore - heap0 < (8L << 20) || heapBefore < (74L << 20) || AssetUnload.LightHeap()) return;
                 long c0 = System.Diagnostics.Stopwatch.GetTimestamp();
                 GC.Collect();
                 collectMs = Ms(c0, System.Diagnostics.Stopwatch.GetTimestamp());
