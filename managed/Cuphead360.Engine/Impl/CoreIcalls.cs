@@ -514,9 +514,15 @@ namespace Cuphead360.Engine
             if (d > 0.999999f) { value = Quaternion.identity; return; }
             if (d < -0.999999f)
             {
-                var axis = Vector3.Cross(Vector3.right, a);
-                if (axis.sqrMagnitude < 1e-6f) axis = Vector3.Cross(Vector3.up, a);
-                value = MathX.AngleAxisRad(Mathf.PI, axis); return;
+                // Opposite: half a turn about an axis across both, and which one shows. Unity's (Moller and Hughes):
+                // left is (0, a.z, -a.y), or (-a.z, 0, a.x) for a along right, and the axis left x a: right to -right
+                // turns about up. Sally Stageplay turns round with transform.right *= -1 (and then reads
+                // eulerAngles.y == 180); turned about forward she was upside down whenever she faced right, her body
+                // and its colliders above her feet ("staying on the ceiling instead of the floor").
+                var left = new Vector3(0f, a.z, -a.y);
+                if (left.sqrMagnitude < 1e-6f) left = new Vector3(-a.z, 0f, a.x);
+                var axis = Vector3.Cross(left.normalized, a);
+                value = new Quaternion(axis.x, axis.y, axis.z, 0f); return;
             }
             var c = Vector3.Cross(a, b);
             value = MathX.Normalize(new Quaternion(c.x, c.y, c.z, 1f + d));
