@@ -1250,6 +1250,7 @@ struct Tex {
     bool soft_wanted;    // waiting in the guessed read-ahead's backlog
     bool evicted;        // let go for room since its last load
     unsigned char reloads;   // loads after being let go (release_unused keeps the often reloaded longer)
+    unsigned char bad_reads; // loads in a row whose read failed
     unsigned char* stored;   // the pack entry's stored bytes, kept (STORED_ARENA)
     unsigned stored_n, stored_used;
     bool scene_kept;         // the scene's own (asked for by its load): its stored bytes never let go for another page's
@@ -1267,7 +1268,7 @@ struct Tex {
     unsigned upload_batch;   // the upload command buffer its last copy went into (Renderer::upload_pending)
     Tex() : image(VK_NULL_HANDLE), mem(VK_NULL_HANDLE), view(VK_NULL_HANDLE), set(VK_NULL_HANDLE), w(0), h(0),
             format(VK_FORMAT_UNDEFINED), bytes(0), last_used(0), retry_at(0), failed(false), pinned(false), loading(false), prefetching(false),
-            pre_wanted(false), unused_pre(false), soft_wanted(false), evicted(false), reloads(0), stored(NULL), stored_n(0), stored_used(0),
+            pre_wanted(false), unused_pre(false), soft_wanted(false), evicted(false), reloads(0), bad_reads(0), stored(NULL), stored_n(0), stored_used(0),
             scene_kept(false), waited_frame(0), first_wanted(false), without_logged(false), drawn_since_load(false),
             evicted_drawn(false), warm(false), warm_rank(0), warm_gen(0), asked_frame(0), drawn_frame(0), raw(0), upload_batch(0) {}
 };
@@ -2762,9 +2763,15 @@ void Renderer::take_loads(bool all) {
             t->loading = false;
             t->prefetching = false;
             if (j->state != 0) {
-                logf("texture %s: %s", j->key.c_str(), j->state == 1 ? "missing from the pack or unreadable (run tools/stage_console.py)" : "bad read from the pack");
-                t->failed = true;
+                // Read again ten seconds later, five times at most: a page given up on is missing for the session.
+                ++t->bad_reads;
+                t->failed = t->bad_reads >= 5;
+                t->retry_at = frame_no_ + 600;
+                logf("texture %s: %s (%u of 5)%s", j->key.c_str(),
+                     j->state == 1 ? "unreadable in the pack (run tools/stage_console.py)" : "bad read from the pack",
+                     (unsigned)t->bad_reads, t->failed ? ", given up" : ", drawn without it for now");
             } else {
+                t->bad_reads = 0;
                 VkFormat f = j->fmt == 1 ? VK_FORMAT_BC1_RGBA_UNORM_BLOCK : j->fmt == 2 ? VK_FORMAT_BC3_UNORM_BLOCK : TARGET_FORMAT;
                 VkBuffer buf;
                 VkDeviceSize off;
@@ -5229,6 +5236,28 @@ struct IoStage {
         if (prev) g_stage = prev;
     }
 };
+// A file call the drive failed is made again after a wait, longer each time, for 20 s at most: the runtime's EIO,
+// EAGAIN and ENOMEM, and for a read ENOENT (the drive away). A missing file or a wrong handle is an answer. A drive
+// that rested while nothing was read can fail the first call that wakes it: once given up on, the texture it was for
+// stayed missing for the session (a black background behind the title's menu after two minutes on the title). A failed
+// read leaves the file's position where it was (xsdk's read), so the same call reads the same bytes.
+const int IO_TRIES = 24;
+static bool io_again(int r, int* tries, double since, const char* what, unsigned len) {
+    if (r == 0) {
+        if (*tries) logf("file: %s (%u bytes) went through at try %d", what, len, *tries + 1);
+        return false;
+    }
+    if ((r != 29 && r != 6 && r != 48 && !(r == 44 && len != 0)) || *tries >= IO_TRIES || now_ms() - since > 20000) {
+        if (*tries) logf("file: %s (%u bytes) failed %d times (error %d): given up", what, len, *tries + 1, r);
+        return false;
+    }
+    if (*tries == 0) logf("file: %s (%u bytes) failed (error %d): tried again", what, len, r);
+    long ms = 50L << (*tries < 4 ? *tries : 4);   // 50, 100, 200, 400, then 800 ms each
+    ++*tries;
+    struct timespec ts = { ms / 1000, (ms % 1000) * 1000000L };
+    nanosleep(&ts, NULL);
+    return true;
+}
 extern "C" int __wrap_srt_plat_open(const char* path, int flags, void** out) {
     IoStage stage("runtime: opening a file", "opening a file", 0);
     if (g_save_thread && save_path(path)) save_drain();   // a save still waiting is on the drive first
@@ -5238,7 +5267,9 @@ extern "C" int __wrap_srt_plat_open(const char* path, int flags, void** out) {
         snprintf(g_last_open, sizeof(g_last_open), "%s", path + from);
     }
     double t0 = now_ms();
-    int r = __real_srt_plat_open(path, flags, out);
+    int r, tries = 0;
+    do r = __real_srt_plat_open(path, flags, out);
+    while (io_again(r, &tries, t0, "opening a file", 0));
     g_io_ms += now_ms() - t0;
     return r;
 }
@@ -5247,7 +5278,9 @@ extern "C" int __wrap_srt_plat_read(void* f, void* buf, size_t len, size_t* done
     IoStage stage("runtime: reading a file", "reading a file", (unsigned)len);
     ++g_io_reads;
     double t0 = now_ms();
-    int r = __real_srt_plat_read(f, buf, len, done);
+    int r, tries = 0;
+    do r = __real_srt_plat_read(f, buf, len, done);
+    while (io_again(r, &tries, t0, "a read", (unsigned)len));
     g_io_ms += now_ms() - t0;
     g_io_bytes += *done;
     return r;
